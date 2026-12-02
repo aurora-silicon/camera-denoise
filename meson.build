@@ -105,6 +105,13 @@ executable('aurora-camera-denoise-metrics', 'tools/cdn-metrics.c',
 install_data('data/boards.conf', install_dir : pkgdatadir)
 install_data('data/denoise.conf', install_dir : pkgdatadir / 'examples')
 
+if pipewire.found()
+  wpdir = get_option('prefix') / get_option('datadir') / 'wireplumber'
+  install_data('data/99-aurora-camera-denoise.conf', install_dir : wpdir / 'wireplumber.conf.d')
+  install_data('data/aurora-camera-names.lua', install_dir : wpdir / 'scripts' / 'monitors' / 'v4l2')
+  install_data('data/aurora-hide-raw-camera.lua', install_dir : wpdir / 'scripts' / 'node')
+endif
+
 unitdir = get_option('systemduserunitdir')
 if unitdir == ''
   systemd = dependency('systemd', required : false)

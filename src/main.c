@@ -873,6 +873,8 @@ static int cam_publish(struct cam *c)
 				  PW_KEY_NODE_NICK, c->src_nick,
 				  PW_KEY_PRIORITY_SESSION, prio,
 				  OWN_PROP, "output", NULL);
+	if (!c->app->stream_name)
+		pw_properties_set(props, OWN_PROP ".source", c->src_name);
 	effect_capabilities(c, props);
 	c->out = pw_stream_new(c->app->core, "camera-denoise", props);
 	if (!c->out)
