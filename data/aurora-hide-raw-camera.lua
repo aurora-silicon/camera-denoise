@@ -3,11 +3,9 @@
 -- Hide the raw V4L2 camera source from desktop and browser clients while
 -- aurora-camera-denoise publishes a filtered Video/Source for it.
 --
--- Clients that enumerate PipeWire Video/Source nodes (GNOME Snapshot, Cheese,
--- browsers, xdg-desktop-portal) would otherwise list two cameras: the filtered
--- stream and the raw V4L2 node beside it. Strip permissions on the raw node for
--- every client except WirePlumber and aurora-camera-denoise itself, and restore
--- access for unrestricted clients if the filter goes away.
+-- Hide duplicate raw sources for unrestricted desktop clients. Leave
+-- restricted clients to WirePlumber's access policy so portal grants
+-- survive filter restarts.
 
 log = Log.open_topic ("s-node")
 
@@ -27,23 +25,11 @@ active_filters = {}
 -- raw node.name -> raw node bound-id (while hidden)
 hidden_ids = {}
 
-local function is_allowed_client (client)
+local function manages_raw_visibility (client)
   local p = client.properties
-  if p ["wireplumber.daemon"] then
-    return true
-  end
-  if p ["application.name"] == "aurora-camera-denoise" and
-      (p ["pipewire.access"] == "unrestricted" or
-       p ["pipewire.access.effective"] == "unrestricted") then
-    return true
-  end
-  return false
-end
-
-local function is_unrestricted (client)
-  local p = client.properties
-  return p ["pipewire.access"] == "unrestricted" or
-      p ["pipewire.access.effective"] == "unrestricted"
+  local access = p ["pipewire.access.effective"] or p ["pipewire.access"]
+  return access == "unrestricted" and not p ["wireplumber.daemon"] and
+      p ["application.name"] ~= "aurora-camera-denoise"
 end
 
 local function set_hidden (raw_name, raw_id)
@@ -53,7 +39,7 @@ local function set_hidden (raw_name, raw_id)
   hidden_ids [raw_name] = raw_id
   log:info ("hiding raw camera node " .. raw_name .. " (" .. raw_id .. ") behind aurora-camera-denoise")
   for client in clients_om:iterate () do
-    if not is_allowed_client (client) then
+    if manages_raw_visibility (client) then
       client:update_permissions { [raw_id] = "-" }
     end
   end
@@ -67,7 +53,7 @@ local function clear_hidden (raw_name)
   end
   log:info ("restoring raw camera node " .. raw_name .. " (" .. raw_id .. ")")
   for client in clients_om:iterate () do
-    if not is_allowed_client (client) and is_unrestricted (client) then
+    if manages_raw_visibility (client) then
       client:update_permissions { [raw_id] = "rwxm" }
     end
   end
@@ -133,7 +119,7 @@ nodes_om:connect ("object-removed", function (_, node)
 end)
 
 clients_om:connect ("object-added", function (_, client)
-  if is_allowed_client (client) then
+  if not manages_raw_visibility (client) then
     return
   end
   for _, raw_id in pairs (hidden_ids) do
