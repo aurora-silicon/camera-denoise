@@ -1,0 +1,295 @@
+/* SPDX-License-Identifier: MIT */
+/* Center Stage framing as a camera_effects.h (ABI 1) plugin. YuNet
+ * (cv::FaceDetectorYN, data/framing) finds faces on a small copy of the luma
+ * a few times a second; the C core (framing.c) turns them into a smoothed crop
+ * window and scales that window back to the full NV12 frame.
+ *
+ * Detection runs on its own thread by default: a frame that starts a
+ * detection only pays for the downscale, and the result is applied on a
+ * later frame. A detection still running when the next one is due is not
+ * queued; that frame is simply not sampled.
+ *
+ * Framing only: background blur/replacement requests are ignored (the frame
+ * passes through, or is framed when framing is also on). C++ only because
+ * OpenCV is; the exported entry point is C. */
+extern "C" {
+#include "../camera_effects.h"
+#include "framing.h"
+}
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/objdetect/face.hpp>
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <new>
+#include <thread>
+#include <vector>
+#include <sys/stat.h>
+
+#ifndef CDN_DATADIR
+#define CDN_DATADIR "/usr/share/aurora-camera-denoise"
+#endif
+#define CDN_FRAMING_MODEL CDN_DATADIR "/framing/face_detection_yunet_2023mar.onnx"
+
+namespace {
+
+struct state {
+	ce_config cfg;
+	cdn_framer framer;
+	cdn_scaler scaler;
+	cv::Ptr<cv::FaceDetectorYN> detector;
+	int dw = 0, dh = 0;
+	bool async = true;
+	/* Frame side */
+	cv::Mat small;
+	uint64_t last_detect = 0;
+	bool detected = false;
+	std::vector<cdn_face> faces;
+	/* Shared with the detector thread under mu */
+	std::mutex mu;
+	std::condition_variable wake;
+	std::thread thread;
+	cv::Mat job;
+	uint64_t job_pts = 0, result_pts = 0;
+	unsigned generation = 0, job_generation = 0;
+	bool pending = false, busy = false, ready = false, stop = false, failed = false;
+	std::vector<cdn_face> result;
+	unsigned detections = 0, found = 0;
+	double detect_ms = 0;
+};
+
+/* Run the network on a prepared detect-size luma picture. */
+void run_detector(state *s, const cv::Mat &luma, std::vector<cdn_face> &out)
+{
+	cv::Mat bgr, faces;
+	cv::cvtColor(luma, bgr, cv::COLOR_GRAY2BGR);
+	s->detector->detect(bgr, faces);
+	out.clear();
+	for (int i = 0; i < faces.rows && i < 64; i++) {
+		const float *r = faces.ptr<float>(i);
+		out.push_back(cdn_face { r[0] / s->dw, r[1] / s->dh, r[2] / s->dw, r[3] / s->dh, r[14] });
+	}
+}
+
+void detector_thread(state *s)
+{
+	std::vector<cdn_face> faces;
+	cv::Mat luma;
+	std::unique_lock<std::mutex> lock(s->mu);
+	for (;;) {
+		s->wake.wait(lock, [s] { return s->stop || s->pending; });
+		if (s->stop)
+			return;
+		std::swap(luma, s->job);
+		uint64_t pts = s->job_pts;
+		unsigned gen = s->job_generation;
+		s->pending = false;
+		lock.unlock();
+		auto t0 = std::chrono::steady_clock::now();
+		bool ok = true;
+		try {
+			run_detector(s, luma, faces);
+		} catch (const std::exception &e) {
+			fprintf(stderr, "camera-framing: %s\n", e.what());
+			ok = false;
+		}
+		double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		lock.lock();
+		s->busy = false;
+		s->detect_ms += ms;
+		s->detections++;
+		if (!ok) {
+			s->failed = true;
+		} else if (gen == s->generation) {
+			s->result = faces;
+			s->result_pts = pts;
+			s->ready = true;
+		}
+		s->wake.notify_all();
+	}
+}
+
+/* Downscale the luma to the detector size, full range. */
+void prepare(state *s, const uint8_t *in)
+{
+	cv::Mat y((int)s->cfg.height, (int)s->cfg.width, CV_8UC1, const_cast<uint8_t *>(in));
+	cv::resize(y, s->small, cv::Size(s->dw, s->dh), 0, 0, cv::INTER_AREA);
+	/* YuNet was trained on full-range pictures. */
+	if (!s->cfg.full_range)
+		s->small.convertTo(s->small, CV_8U, 255.0 / 219.0, -16.0 * 255.0 / 219.0);
+}
+
+void destroy(void *opaque)
+{
+	state *s = static_cast<state *>(opaque);
+	if (!s)
+		return;
+	if (s->thread.joinable()) {
+		{
+			std::lock_guard<std::mutex> lock(s->mu);
+			s->stop = true;
+		}
+		s->wake.notify_all();
+		s->thread.join();
+	}
+	cdn_scaler_free(&s->scaler);
+	delete s;
+}
+
+void *create_with(const ce_config *c, const char *model, const cdn_framing_params *params)
+{
+	if (!c || c->abi != CE_ABI || c->width < 2 || c->height < 2 || ((c->width | c->height) & 1))
+		return nullptr;
+	struct stat st;
+	if (stat(model, &st)) {
+		fprintf(stderr, "camera-framing: no face model at %s\n", model);
+		return nullptr;
+	}
+	state *s = new (std::nothrow) state();
+	if (!s)
+		return nullptr;
+	s->cfg = *c;
+	cdn_framer_init(&s->framer, params, c->width, c->height, c->zoom_min, c->zoom_max,
+			c->zoom_default, c->zoom);
+	if (cdn_scaler_init(&s->scaler, c->width, c->height)) {
+		delete s;
+		return nullptr;
+	}
+	const cdn_framing_params &p = s->framer.p;
+	s->async = p.detect_async;
+	s->dw = (int)std::min(std::max(p.detect_width, 32u), c->width);
+	s->dh = std::max(1, (int)std::lround((double)c->height * s->dw / c->width));
+	try {
+		/* One thread: detection should not fan out over every core next
+		 * to the camera pipeline. */
+		cv::setNumThreads(1);
+		s->detector = cv::FaceDetectorYN::create(model, "", cv::Size(s->dw, s->dh),
+							 p.score_threshold, p.nms_threshold, (int)p.max_faces);
+		if (s->async)
+			s->thread = std::thread(detector_thread, s);
+	} catch (const std::exception &e) {
+		fprintf(stderr, "camera-framing: %s\n", e.what());
+		s->detector.release();
+	}
+	if (!s->detector) {
+		destroy(s);
+		return nullptr;
+	}
+	if (c->background)
+		fprintf(stderr, "camera-framing: background effects need the camera-effects backend; framing only\n");
+	return s;
+}
+
+void *create(const ce_config *c)
+{
+	return create_with(c, CDN_FRAMING_MODEL, nullptr);
+}
+
+int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
+{
+	state *s = static_cast<state *>(opaque);
+	const size_t bytes = (size_t)s->cfg.width * s->cfg.height * 3 / 2;
+	if (!s->cfg.framing) {
+		memcpy(out, in, bytes);
+		return 0;
+	}
+	/* 10 % slack so 10 Hz is every third frame at 30 fps, not every fourth. */
+	const double interval = s->framer.p.detect_interval * 0.9e9;
+	const bool due = !s->detected || pts < s->last_detect || (double)(pts - s->last_detect) >= interval;
+	try {
+		if (s->async) {
+			std::unique_lock<std::mutex> lock(s->mu);
+			if (s->failed)
+				return -EIO;
+			if (s->ready) {
+				s->ready = false;
+				s->faces.swap(s->result);
+				uint64_t at = s->result_pts;
+				lock.unlock();
+				cdn_framer_faces(&s->framer, s->faces.data(), (unsigned)s->faces.size(), at);
+				lock.lock();
+			}
+			if (due && !s->busy) {
+				lock.unlock();
+				prepare(s, in);
+				lock.lock();
+				std::swap(s->job, s->small);
+				s->job_pts = pts;
+				s->job_generation = s->generation;
+				s->pending = s->busy = true;
+				s->last_detect = pts;
+				s->detected = true;
+				s->wake.notify_all();
+			}
+		} else if (due) {
+			prepare(s, in);
+			auto t0 = std::chrono::steady_clock::now();
+			run_detector(s, s->small, s->faces);
+			s->detect_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+			s->detections++;
+			s->last_detect = pts;
+			s->detected = true;
+			cdn_framer_faces(&s->framer, s->faces.data(), (unsigned)s->faces.size(), pts);
+		}
+	} catch (const std::exception &e) {
+		fprintf(stderr, "camera-framing: %s\n", e.what());
+		return -EIO;
+	}
+	s->found = (unsigned)s->faces.size();
+	cdn_window w;
+	cdn_framer_step(&s->framer, pts, &w);
+	cdn_nv12_crop_scale(&s->scaler, in, out, &w);
+	return 0;
+}
+
+void reset(void *opaque)
+{
+	state *s = static_cast<state *>(opaque);
+	std::lock_guard<std::mutex> lock(s->mu);
+	cdn_framer_reset(&s->framer);
+	s->generation++; /* drop a detection of the old timeline */
+	s->ready = false;
+	s->detected = false;
+	s->faces.clear();
+}
+
+const ce_ops ops = { CE_ABI, create, process, reset, destroy };
+
+} // namespace
+
+extern "C" {
+
+void *cdn_framing_create(const struct ce_config *c, const char *model, const struct cdn_framing_params *p)
+{
+	return create_with(c, model ? model : CDN_FRAMING_MODEL, p);
+}
+
+/* Wait for a running detection (tests). */
+void cdn_framing_idle(void *opaque)
+{
+	state *s = static_cast<state *>(opaque);
+	std::unique_lock<std::mutex> lock(s->mu);
+	s->wake.wait(lock, [s] { return !s->busy; });
+}
+
+void cdn_framing_stats(void *opaque, unsigned *detections, unsigned *faces, double *detect_ms)
+{
+	state *s = static_cast<state *>(opaque);
+	std::lock_guard<std::mutex> lock(s->mu);
+	*detections = s->detections;
+	*faces = s->found;
+	*detect_ms = s->detect_ms;
+}
+
+__attribute__((visibility("default"))) const struct ce_ops *camera_effects_entry(void)
+{
+	return &ops;
+}
+
+}

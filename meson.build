@@ -132,3 +132,43 @@ test('config', executable('test_config', 'tests/test_config.c', dependencies : c
   args : [meson.current_build_dir(), files('data/boards.conf')])
 
 test('effects', executable('test_effects', 'tests/test_effects.c', dependencies : core_dep))
+
+# Center Stage framing: the window logic and NV12 scaler are plain C and
+# always tested; the effects plugin with the YuNet face detector needs OpenCV.
+framing_core = static_library('cdn-framing', 'src/framing/framing.c',
+  dependencies : m, pic : true, gnu_symbol_visibility : 'hidden')
+framing_core_dep = declare_dependency(link_with : framing_core, dependencies : m)
+test('framing', executable('test_framing', 'tests/test_framing.c',
+  dependencies : framing_core_dep))
+sha256sum = find_program('sha256sum', required : false)
+if sha256sum.found()
+  test('framing-model', sha256sum, args : ['-c', 'face_detection_yunet_2023mar.onnx.sha256'],
+    workdir : meson.current_source_dir() / 'data' / 'framing')
+endif
+
+have_framing = false
+if not get_option('framing').disabled() and add_languages('cpp', required : get_option('framing'), native : false)
+  opencv = dependency('opencv4', version : '>= 4.8', required : get_option('framing'))
+  if opencv.found()
+    have_framing = meson.get_compiler('cpp').has_header('opencv2/objdetect/face.hpp',
+      dependencies : opencv, required : get_option('framing'))
+  endif
+endif
+if not have_framing
+  message('OpenCV with cv::FaceDetectorYN not found: the framing plugin is not built')
+else
+  framing_cv = static_library('cdn-framing-cv', 'src/framing/plugin.cpp',
+    cpp_args : ['-DCDN_DATADIR="@0@"'.format(pkgdatadir)],
+    link_with : framing_core, dependencies : opencv, pic : true,
+    gnu_symbol_visibility : 'hidden', override_options : ['cpp_std=c++17'])
+  framing_plugin = shared_module('aurora-camera-framing', link_whole : framing_cv, dependencies : opencv,
+    gnu_symbol_visibility : 'hidden', link_language : 'cpp',
+    install : true, install_dir : backenddir)
+  install_data('data/framing/face_detection_yunet_2023mar.onnx', 'data/framing/LICENSE.yunet',
+    install_dir : pkgdatadir / 'framing')
+  test('framing-detector', executable('test_framing_detector', 'tests/test_framing_detector.c',
+    link_with : framing_cv, dependencies : [opencv, framing_core_dep], link_language : 'cpp'),
+    args : [meson.current_source_dir() / 'data' / 'framing' / 'face_detection_yunet_2023mar.onnx',
+            framing_plugin.full_path()],
+    timeout : 120)
+endif

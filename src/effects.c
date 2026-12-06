@@ -30,21 +30,33 @@ static uint64_t now_ns(void)
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
-static const struct ce_ops *load(void)
+struct plugin { const char *name; void *library; const struct ce_ops *ops; };
+static const struct ce_ops *load_one(struct plugin *p)
 {
-	static void *library;
-	static const struct ce_ops *ops;
 	const struct ce_ops *(*entry)(void);
-	/* Called only on the main loop; keep the Python interpreter DSO resident. */
-	if (ops) return ops;
-	if (!library) library = dlopen(CDN_BACKEND_DIR "/libaurora-camera-effects.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-	if (!library) { fprintf(stderr, "camera-effects: %s\n", dlerror()); return NULL; }
-	*(void **)(&entry) = dlsym(library, CE_ENTRY);
-	ops = entry ? entry() : NULL;
-	if (!ops || ops->abi != CE_ABI || !ops->create || !ops->process || !ops->destroy) {
-		fprintf(stderr, "camera-effects: incompatible plugin\n");
-		ops = NULL;
+	if (p->ops) return p->ops;
+	if (!p->library) p->library = dlopen(p->name, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+	if (!p->library) { fprintf(stderr, "camera-effects: %s\n", dlerror()); return NULL; }
+	*(void **)(&entry) = dlsym(p->library, CE_ENTRY);
+	p->ops = entry ? entry() : NULL;
+	if (!p->ops || p->ops->abi != CE_ABI || !p->ops->create || !p->ops->process || !p->ops->destroy) {
+		fprintf(stderr, "camera-effects: incompatible plugin %s\n", p->name);
+		p->ops = NULL;
 	}
+	return p->ops;
+}
+/* The companion model backend does background effects (and may frame); the
+ * project's own framing plugin does framing only. Framing-only streams prefer
+ * the framing plugin, background streams need the backend. */
+static const struct ce_ops *load(const struct ce_config *cfg)
+{
+	/* Called only on the main loop; keep the Python interpreter DSO resident. */
+	static struct plugin backend = { CDN_BACKEND_DIR "/libaurora-camera-effects.so", NULL, NULL };
+	static struct plugin framing = { CDN_BACKEND_DIR "/libaurora-camera-framing.so", NULL, NULL };
+	const struct ce_ops *ops = NULL;
+	if (!cfg->background && cfg->framing && (ops = load_one(&framing))) return ops;
+	if ((ops = load_one(&backend))) return ops;
+	if (cfg->background && cfg->framing) ops = load_one(&framing);
 	return ops;
 }
 static struct cdn_frame frame(struct cdn_effects *s, uint8_t *data)
@@ -98,7 +110,7 @@ struct cdn_effects *cdn_effects_new(const struct ce_config *cfg, const struct ce
 {
 	if (!cfg || cfg->abi != CE_ABI || cfg->width < 2 || cfg->height < 2 ||
 		cfg->width > 4096 || cfg->height > 2160 || ((cfg->width | cfg->height)&1)) return NULL;
-	if (!ops) ops = load();
+	if (!ops) ops = load(cfg);
 	if (!ops || ops->abi != CE_ABI || !ops->create || !ops->process || !ops->destroy) return NULL;
 	struct cdn_effects *s = calloc(1, sizeof(*s));
 	if (!s) return NULL;
