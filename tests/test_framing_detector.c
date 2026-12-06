@@ -116,6 +116,21 @@ int main(int argc, char **argv)
 	CHECK(detections == det_n + 1); /* reset detects again at once */
 	ops->destroy(s);
 
+	/* Frames without timestamps (pts 0, as the host passes for missing ones)
+	 * still advance: detection stays due at its rate in real time. */
+	s = cdn_framing_create(&cfg, argv[1], &inline_params);
+	CHECK(s);
+	if (!s) return 1;
+	for (unsigned i = 0; i < 12; i++) {
+		CHECK(ops->process(s, in, out, 0) == 0);
+		struct timespec pause = { 0, 50000000 };
+		nanosleep(&pause, NULL);
+	}
+	cdn_framing_stats(s, &detections, &faces, &detect_ms);
+	/* ~600 ms at <= 10 Hz: more than the first detection, at most one per 90 ms. */
+	CHECK(detections >= 3 && detections <= 8);
+	ops->destroy(s);
+
 	/* Default (threaded) detection, paced at 30 fps in real time. */
 	s = cdn_framing_create(&cfg, argv[1], NULL);
 	CHECK(s);

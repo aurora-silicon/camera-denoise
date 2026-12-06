@@ -62,7 +62,41 @@ struct state {
 	std::vector<cdn_face> result;
 	unsigned detections = 0, found = 0;
 	double detect_ms = 0;
+	/* Frame timeline (see timeline()) */
+	bool t_started = false;
+	uint64_t t_last = 0, in_last = 0, wall_last = 0;
 };
+
+uint64_t mono_ns()
+{
+	return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/* The framing follows time, so it needs one that always moves forward. A
+ * frame with a usable timestamp advances by its distance to the previous
+ * one; a frame without (0, repeated or going back) by the monotonic time
+ * since the previous frame, at least 1 ms. */
+uint64_t timeline(state *s, uint64_t pts)
+{
+	const uint64_t now = mono_ns();
+	uint64_t t;
+	if (!s->t_started)
+		t = pts ? pts : now;
+	else if (pts && s->in_last && pts > s->in_last)
+		t = s->t_last + (pts - s->in_last);
+	else
+		t = s->t_last + std::max<uint64_t>(now - s->wall_last, 1000000);
+	s->t_started = true;
+	s->t_last = t;
+	s->wall_last = now;
+	if (pts)
+		s->in_last = pts;
+	return t;
+}
+
+/* OpenCV's thread setting is process-wide: set it once, not per worker. */
+std::once_flag cv_threads_once;
 
 /* Run the network on a prepared detect-size luma picture. */
 void run_detector(state *s, const cv::Mat &luma, std::vector<cdn_face> &out)
@@ -168,7 +202,7 @@ void *create_with(const ce_config *c, const char *model, const cdn_framing_param
 	try {
 		/* One thread: detection should not fan out over every core next
 		 * to the camera pipeline. */
-		cv::setNumThreads(1);
+		std::call_once(cv_threads_once, [] { cv::setNumThreads(1); });
 		s->detector = cv::FaceDetectorYN::create(model, "", cv::Size(s->dw, s->dh),
 							 p.score_threshold, p.nms_threshold, (int)p.max_faces);
 		if (s->async)
@@ -194,6 +228,7 @@ void *create(const ce_config *c)
 int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 {
 	state *s = static_cast<state *>(opaque);
+	pts = timeline(s, pts);
 	const size_t bytes = (size_t)s->cfg.width * s->cfg.height * 3 / 2;
 	if (!s->cfg.framing) {
 		memcpy(out, in, bytes);
@@ -254,6 +289,7 @@ void reset(void *opaque)
 	std::lock_guard<std::mutex> lock(s->mu);
 	cdn_framer_reset(&s->framer);
 	s->generation++; /* drop a detection of the old timeline */
+	s->t_started = false;
 	s->ready = false;
 	s->detected = false;
 	s->faces.clear();

@@ -47,17 +47,21 @@ static const struct ce_ops *load_one(struct plugin *p)
 }
 /* The companion model backend does background effects (and may frame); the
  * project's own framing plugin does framing only. Framing-only streams prefer
- * the framing plugin, background streams need the backend. */
+ * the framing plugin, background streams need the backend. Both are loaded
+ * only on the main loop; keep the Python interpreter DSO resident. */
+static struct plugin backend = { CDN_BACKEND_DIR "/libaurora-camera-effects.so", NULL, NULL };
+static struct plugin framing = { CDN_BACKEND_DIR "/libaurora-camera-framing.so", NULL, NULL };
 static const struct ce_ops *load(const struct ce_config *cfg)
 {
-	/* Called only on the main loop; keep the Python interpreter DSO resident. */
-	static struct plugin backend = { CDN_BACKEND_DIR "/libaurora-camera-effects.so", NULL, NULL };
-	static struct plugin framing = { CDN_BACKEND_DIR "/libaurora-camera-framing.so", NULL, NULL };
 	const struct ce_ops *ops = NULL;
 	if (!cfg->background && cfg->framing && (ops = load_one(&framing))) return ops;
 	if ((ops = load_one(&backend))) return ops;
 	if (cfg->background && cfg->framing) ops = load_one(&framing);
 	return ops;
+}
+int cdn_effects_framing_available(void)
+{
+	return load_one(&framing) || load_one(&backend);
 }
 static struct cdn_frame frame(struct cdn_effects *s, uint8_t *data)
 {
