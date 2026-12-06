@@ -134,7 +134,7 @@ int main(int argc, char **argv)
 		CHECK(!strcmp(c.board, "sensor:imx958-uw"));
 		CHECK(c.trig.enter_gain == 3584 && c.trig.exit_gain == 2816);
 		CHECK(c.framing.supported && c.framing.minimum == 1.0f &&
-		      c.framing.maximum == 6.0f && c.framing.default_zoom == 1.5f);
+		      c.framing.maximum == 3.0f && c.framing.default_zoom == 1.5f);
 
 		/* User settings still override [sensor:imx958-uw] defaults. */
 		f = fopen(user, "w");
@@ -160,7 +160,7 @@ int main(int argc, char **argv)
 			CHECK(cdn_config_load_sensor(&c, NULL, compat_j616s, shipped, NULL, 0) == 0);
 			CHECK(!strcmp(c.board, "apple,j616s"));
 			CHECK(c.trig.enter_gain == 3584 && c.trig.exit_gain == 2816);
-			CHECK(c.framing.supported && c.framing.maximum == 6.0f &&
+			CHECK(c.framing.supported && c.framing.maximum == 3.0f &&
 			      c.framing.default_zoom == 1.5f);
 			CHECK(cdn_config_load_sensor(&c, "", compat_j616s, shipped, NULL, 0) == 0);
 			CHECK(!strcmp(c.board, "apple,j616s"));
