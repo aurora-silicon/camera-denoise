@@ -59,7 +59,7 @@ The filter calls a small backend interface (`src/backend.h`). The CPU backend is
 
     meson setup build && ninja -C build && meson test -C build
 
-Needs `libpipewire-0.3` for the filter itself. The backend, tools and tests build without it. The framing plugin needs OpenCV 4 (`opencv4.pc`, with `dnn` and `objdetect`) and a C++ compiler; without them it is skipped.
+Needs `libpipewire-0.3` for the filter itself. The backend, tools and tests build without it. The framing plugin needs OpenCV 4.8 or later (`opencv4.pc` or `opencv5.pc`, with `dnn` and `objdetect`) and a C++ compiler; without them it is skipped.
 
 ## License
 
