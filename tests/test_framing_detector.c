@@ -121,14 +121,18 @@ int main(int argc, char **argv)
 	s = cdn_framing_create(&cfg, argv[1], &inline_params);
 	CHECK(s);
 	if (!s) return 1;
+	double t0 = now_ms();
 	for (unsigned i = 0; i < 12; i++) {
 		CHECK(ops->process(s, in, out, 0) == 0);
 		struct timespec pause = { 0, 50000000 };
 		nanosleep(&pause, NULL);
 	}
+	double elapsed = now_ms() - t0;
 	cdn_framing_stats(s, &detections, &faces, &detect_ms);
-	/* ~600 ms at <= 10 Hz: more than the first detection, at most one per 90 ms. */
-	CHECK(detections >= 3 && detections <= 8);
+	/* >= 600 ms at <= 10 Hz: more than the first detection, at most one per
+	 * 90 ms of the time that really passed (a slow or emulated builder spends
+	 * longer per detection, so more of them fall due). */
+	CHECK(detections >= 3 && detections <= 1 + (unsigned)(elapsed / 90));
 	ops->destroy(s);
 
 	/* Default (threaded) detection, paced at 30 fps in real time. */
