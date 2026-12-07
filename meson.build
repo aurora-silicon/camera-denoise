@@ -152,7 +152,7 @@ endif
 
 have_framing = false
 if not get_option('framing').disabled() and add_languages('cpp', required : get_option('framing'), native : false)
-  opencv = dependency('opencv4', version : '>= 4.8', required : get_option('framing'))
+  opencv = dependency('opencv4', 'opencv5', version : '>= 4.8', required : get_option('framing'))
   if opencv.found()
     have_framing = meson.get_compiler('cpp').has_header('opencv2/objdetect/face.hpp',
       dependencies : opencv, required : get_option('framing'))

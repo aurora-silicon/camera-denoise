@@ -68,7 +68,7 @@ thresholds continue to use their established config.
 ## Framing plugin (Center Stage)
 
 The project builds its own framing plugin,
-`<libdir>/aurora-camera-denoise/libaurora-camera-framing.so`, when OpenCV 4
+`<libdir>/aurora-camera-denoise/libaurora-camera-framing.so`, when OpenCV 4.8+
 (with `dnn` and `objdetect`) is available at build time (`-Dframing=auto`, the
 default; `enabled` requires it, `disabled` skips it). It installs the YuNet
 face model (MIT, OpenCV model zoo, see `data/framing/README.md`) to

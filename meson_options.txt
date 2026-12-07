@@ -5,4 +5,4 @@ option('systemduserunitdir', type : 'string', value : '',
 option('gpu', type : 'feature', value : 'auto',
   description : 'Build the Vulkan compute backend (Vulkan 1.1 and glslangValidator)')
 option('framing', type : 'feature', value : 'auto',
-  description : 'Build the face-framing (Center Stage) effects plugin (needs OpenCV 4 with dnn and a C++ compiler)')
+  description : 'Build the face-framing (Center Stage) effects plugin (needs OpenCV 4.8 or later with dnn and a C++ compiler)')
