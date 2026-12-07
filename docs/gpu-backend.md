@@ -1,7 +1,7 @@
 # Vulkan temporal backend
 
 `cdn-backend-gpu.so` implements the ABI v1 backend on Vulkan 1.1 compute.
-It needs no display server or window surface. Honeykrisp/Borealis use the
+It needs no display server or window surface. Borealis uses the
 same shaders on G13/G14/G16/G17; actual driver/device validation is recorded
 separately below. The temporal stage stays on the CPU unless you ask for
 the GPU with `temporal-backend = gpu` in `denoise.conf` or
