@@ -237,6 +237,13 @@ static double mono_ms(void)
 	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
+/* Framing is offered only where the board declares it and the framing plugin
+ * is installed, so a build without it never accepts framing. */
+static int framing_supported(const struct app *a)
+{
+	return a->cfg.framing.supported && cdn_effects_framing_available();
+}
+
 /* Model work runs on its own bounded worker. These controls belong to this
  * output instance only, never to a device or another application's stream. */
 static void setup_effects(struct cam *c)
@@ -245,7 +252,7 @@ static void setup_effects(struct cam *c)
 	c->effects = NULL;
 	if (!c->have_fmt || (!c->effect_cfg.background && !c->effect_cfg.framing)) return;
 	const struct cdn_framing_cfg *board = &c->app->cfg.framing;
-	if (c->effect_cfg.framing && !board->supported) {
+	if (c->effect_cfg.framing && !framing_supported(c->app)) {
 		fprintf(stderr, "camera-effects: framing unsupported by this board\n");
 		return;
 	}
@@ -270,7 +277,7 @@ static void setup_effects(struct cam *c)
 static void effect_capabilities(struct cam *c, struct pw_properties *props)
 {
 	const struct cdn_framing_cfg *board = &c->app->cfg.framing;
-	pw_properties_set(props, "camera.framing.supported", board->supported ? "true" : "false");
+	pw_properties_set(props, "camera.framing.supported", framing_supported(c->app) ? "true" : "false");
 	pw_properties_setf(props, "camera.zoom.min", "%.3f", board->minimum);
 	pw_properties_setf(props, "camera.zoom.max", "%.3f", board->maximum);
 	pw_properties_setf(props, "camera.zoom.default", "%.3f", board->default_zoom);
@@ -330,7 +337,7 @@ static int set_effect_props(struct cam *c, const struct spa_pod *param)
 		key = NULL;
 	}
 	const struct cdn_framing_cfg *board = &c->app->cfg.framing;
-	if (key || !isfinite(next.zoom) || (next.framing && !board->supported) ||
+	if (key || !isfinite(next.zoom) || (next.framing && !framing_supported(c->app)) ||
 		(next.zoom != 0 && (next.zoom < board->minimum || next.zoom > board->maximum)) ||
 		(next.background == 2 && !next.replacement[0])) return -EINVAL;
 	if (memcmp(&next, &c->effect_cfg, sizeof(next))) {
@@ -1096,7 +1103,7 @@ static void apply_config_to_cams(struct app *a)
 
 	spa_list_for_each(c, &a->cams, link) {
 		cdn_trigger_init(&c->trig, &a->cfg.trig, a->cfg.mode);
-		if (!a->cfg.framing.supported)
+		if (!framing_supported(a))
 			c->effect_cfg.framing = 0;
 		if (c->effect_cfg.zoom != 0 &&
 		    (c->effect_cfg.zoom < a->cfg.framing.minimum ||

@@ -59,7 +59,7 @@ The filter calls a small backend interface (`src/backend.h`). The CPU backend is
 
     meson setup build && ninja -C build && meson test -C build
 
-Needs `libpipewire-0.3` for the filter itself. The backend, tools and tests build without it.
+Needs `libpipewire-0.3` for the filter itself. The backend, tools and tests build without it. The framing plugin needs OpenCV 4 (`opencv4.pc`, with `dnn` and `objdetect`) and a C++ compiler; without them it is skipped.
 
 ## License
 
@@ -69,3 +69,13 @@ MIT
 
 Named stream outputs can opt into background blur/replacement and board-supported
 face framing. Both start off. See [per-stream controls and backend installation](docs/effects.md).
+
+## Center Stage (auto-framing)
+
+On the 12 MP ultra-wide front camera the filter can keep the people in the picture, like Center Stage on macOS: it finds faces, crops a head-and-shoulders window out of the wide frame, follows them smoothly as they move and scales the window back up to the stream size. With nobody in view for two seconds it eases back to the default view. The camera driver cannot crop in hardware, so this is a digital crop of the delivered frame.
+
+It needs the framing plugin (built when OpenCV is installed at build time, `-Dframing=enabled` to require it) and a camera whose board data says `framing-supported = true` (the `[sensor:imx958-uw]` entry in `boards.conf`; other boards can opt in through `denoise.conf`). It is off on every stream until an application or the user turns it on for that output:
+
+    pw-cli set-param NODE_ID Props '{ params = [ "camera.framing" true "camera.zoom" 0.0 ] }'
+
+`camera.zoom` 0 is automatic zoom; a value within `camera.zoom.min`..`camera.zoom.max` fixes the zoom and keeps following the faces. The plugin does framing only, not background blur. Face detection uses the MIT-licensed YuNet model from the OpenCV model zoo ([data/framing](data/framing/README.md)). Details in [docs/effects.md](docs/effects.md#framing-plugin-center-stage).

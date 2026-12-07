@@ -49,8 +49,10 @@ Settings last for that output's lifetime. `camera.zoom = 0.0` means automatic
 zoom; framing starts at the board's default. Both effects can be combined.
 
 The existing `boards.conf`, selected by device-tree compatible, supplies stock
-framing capability and zoom bounds. J616s has `framing-supported = true`, zoom
-1.0–6.0, and default 1.5 for its ultra-wide front sensor. J700/Neo and unknown
+framing capability and zoom bounds. The 12 MP ultra-wide front sensor
+(`[sensor:imx958-uw]`, and J616s for kernels without the sensor attribute) has
+`framing-supported = true`, zoom 1.0–3.0 and default 1.5, from the stream
+geometry (see the comment in `boards.conf`). J700/Neo and unknown
 boards have no framing capability by default. On any board the user can opt in:
 `framing-supported = true` and the
 `framing-zoom-min`/`-max`/`-default` keys in the `[denoise]` section of
@@ -62,6 +64,41 @@ Node properties `camera.framing.supported` and `camera.zoom.min`,
 `camera.zoom.max`, `camera.zoom.default` expose this capability to UIs. No
 framing calibration was taken from private files. Denoise controls and board
 thresholds continue to use their established config.
+
+## Framing plugin (Center Stage)
+
+The project builds its own framing plugin,
+`<libdir>/aurora-camera-denoise/libaurora-camera-framing.so`, when OpenCV 4
+(with `dnn` and `objdetect`) is available at build time (`-Dframing=auto`, the
+default; `enabled` requires it, `disabled` skips it). It installs the YuNet
+face model (MIT, OpenCV model zoo, see `data/framing/README.md`) to
+`<datadir>/aurora-camera-denoise/framing/`.
+
+- Faces are detected on a 320 px wide copy of the luma, at most 10 times a
+  second, on a thread of its own, so a frame never waits for the network.
+- The target is the union of all confident faces widened to head and shoulders,
+  with the output's aspect ratio; automatic zoom stays within the board's
+  `framing-zoom-min`/`-max`. A non-zero `camera.zoom` fixes the zoom and keeps
+  the people centred (or the frame centre when nobody is seen).
+- The window follows with a critically damped spring, speed limited and with a
+  dead zone, so detector noise and small head movements do not move the
+  picture and it never swings past the target. Two seconds without a face eases
+  back to the default zoom at the frame centre.
+- The window is cropped from the delivered wide frame and scaled back to the
+  stream size (bilinear, NV12), on the CPU. The kernel ISP cannot crop or pan a
+  live stream, so this is digital zoom: higher zoom means softer pictures.
+- All constants are in `struct cdn_framing_params` (`src/framing/framing.h`);
+  there are no per-board tables.
+
+It does framing only, and it is the only plugin framing is claimed for: the
+companion backend's ABI cannot say whether it frames. Streams with only framing
+use this plugin; streams that also ask for background blur or replacement run
+the companion backend for the background and then this plugin for the framing,
+and frame without the background effect when the backend is not installed.
+`camera.framing.supported` is true only where the board data declares framing
+and this plugin is installed. Cost on a 1080p
+stream: about 3 ms per frame on one x86 core for the crop and scale, and a few
+ms per detection on the detector thread.
 
 ## Optional backend and frame ownership
 

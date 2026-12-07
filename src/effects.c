@@ -18,6 +18,10 @@ struct queue { _Atomic unsigned read, write; struct slot slots[QUEUE]; };
 struct cdn_effects {
 	struct ce_config cfg;
 	const struct ce_ops *ops;
+	/* Framing after a background backend: second stage, its own config. */
+	struct ce_config frame_cfg;
+	const struct ce_ops *frame_ops;
+	uint8_t *tmp;
 	size_t bytes;
 	struct queue input, output;
 	pthread_t worker;
@@ -30,22 +34,38 @@ static uint64_t now_ns(void)
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
-static const struct ce_ops *load(void)
+struct plugin { const char *file; void *library; const struct ce_ops *ops; };
+static const struct ce_ops *load_one(struct plugin *p)
 {
-	static void *library;
-	static const struct ce_ops *ops;
 	const struct ce_ops *(*entry)(void);
-	/* Called only on the main loop; keep the Python interpreter DSO resident. */
-	if (ops) return ops;
-	if (!library) library = dlopen(CDN_BACKEND_DIR "/libaurora-camera-effects.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-	if (!library) { fprintf(stderr, "camera-effects: %s\n", dlerror()); return NULL; }
-	*(void **)(&entry) = dlsym(library, CE_ENTRY);
-	ops = entry ? entry() : NULL;
-	if (!ops || ops->abi != CE_ABI || !ops->create || !ops->process || !ops->destroy) {
-		fprintf(stderr, "camera-effects: incompatible plugin\n");
-		ops = NULL;
+	char path[4096];
+	if (p->ops) return p->ops;
+	if (!p->library) {
+		/* Same directory override as the denoise backends (backend.c), for tests. */
+		const char *dir = getenv("CDN_BACKEND_DIR");
+		if (!dir || !*dir) dir = CDN_BACKEND_DIR;
+		if (snprintf(path, sizeof(path), "%s/%s", dir, p->file) >= (int)sizeof(path)) return NULL;
+		p->library = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
 	}
-	return ops;
+	if (!p->library) { fprintf(stderr, "camera-effects: %s\n", dlerror()); return NULL; }
+	*(void **)(&entry) = dlsym(p->library, CE_ENTRY);
+	p->ops = entry ? entry() : NULL;
+	if (!p->ops || p->ops->abi != CE_ABI || !p->ops->create || !p->ops->process || !p->ops->destroy) {
+		fprintf(stderr, "camera-effects: incompatible plugin %s\n", p->file);
+		p->ops = NULL;
+	}
+	return p->ops;
+}
+/* The companion model backend does background effects; the project's own
+ * framing plugin does framing. The backend's ABI says nothing about framing,
+ * so framing is always the framing plugin's: alone for framing-only streams,
+ * as a second stage after the backend when both are asked for. Both are
+ * loaded only on the main loop; keep the Python interpreter DSO resident. */
+static struct plugin backend = { "libaurora-camera-effects.so", NULL, NULL };
+static struct plugin framing = { "libaurora-camera-framing.so", NULL, NULL };
+int cdn_effects_framing_available(void)
+{
+	return load_one(&framing) != NULL;
 }
 static struct cdn_frame frame(struct cdn_effects *s, uint8_t *data)
 {
@@ -56,9 +76,11 @@ static void *work(void *opaque)
 {
 	struct cdn_effects *s = opaque;
 	void *state = s->ops->create(&s->cfg);
+	void *frame_state = s->frame_ops ? s->frame_ops->create(&s->frame_cfg) : NULL;
 	uint64_t last_pts = 0;
 	int reported = 0;
 	if (!state) fprintf(stderr, "camera-effects: model initialization failed; frames pass through\n");
+	if (s->frame_ops && !frame_state) fprintf(stderr, "camera-effects: framing initialization failed; no framing\n");
 	while (!atomic_load_explicit(&s->stop, memory_order_acquire)) {
 		while (sem_wait(&s->wake) && errno == EINTR) {}
 		if (atomic_load_explicit(&s->stop, memory_order_acquire)) break;
@@ -77,13 +99,20 @@ static void *work(void *opaque)
 		unsigned or = atomic_load_explicit(&s->output.read, memory_order_acquire);
 		if (ow - or < QUEUE) {
 			struct slot *out = &s->output.slots[ow % QUEUE];
-			if (state && s->ops->reset && last_pts &&
-				(in->pts <= last_pts || in->pts-last_pts > 1000000000u))
+			int jump = last_pts && (in->pts <= last_pts || in->pts-last_pts > 1000000000u);
+			if (state && s->ops->reset && jump)
 				s->ops->reset(state);
-			int rc = state ? s->ops->process(state, in->data, out->data, in->pts) : -EIO;
+			if (frame_state && s->frame_ops->reset && jump)
+				s->frame_ops->reset(frame_state);
+			uint8_t *first = frame_state ? s->tmp : out->data;
+			int rc = state ? s->ops->process(state, in->data, first, in->pts) : -EIO;
 			if (rc) {
-				memcpy(out->data, in->data, s->bytes);
+				memcpy(first, in->data, s->bytes);
 				if (!reported++) fprintf(stderr, "camera-effects: inference failed (%d); frame passed through\n", rc);
+			}
+			if (frame_state && s->frame_ops->process(frame_state, first, out->data, in->pts)) {
+				memcpy(out->data, first, s->bytes);
+				if (!reported++) fprintf(stderr, "camera-effects: framing failed; frame not framed\n");
 			}
 			out->pts = in->pts; out->seq = in->seq; out->enqueued = in->enqueued;
 			last_pts = in->pts;
@@ -92,18 +121,44 @@ static void *work(void *opaque)
 		atomic_store_explicit(&s->input.read, r + 1, memory_order_release);
 	}
 	if (state) s->ops->destroy(state);
+	if (frame_state) s->frame_ops->destroy(frame_state);
 	return NULL;
 }
 struct cdn_effects *cdn_effects_new(const struct ce_config *cfg, const struct ce_ops *ops)
 {
 	if (!cfg || cfg->abi != CE_ABI || cfg->width < 2 || cfg->height < 2 ||
 		cfg->width > 4096 || cfg->height > 2160 || ((cfg->width | cfg->height)&1)) return NULL;
-	if (!ops) ops = load();
+	const struct ce_ops *frame_ops = NULL;
+	int framing_alone = 0;
+	if (!ops) {
+		if (cfg->background) {
+			ops = load_one(&backend);
+			if (cfg->framing) {
+				const struct ce_ops *f = load_one(&framing);
+				/* Without the backend the framing plugin frames only. */
+				if (ops) frame_ops = f; else { ops = f; framing_alone = 1; }
+			}
+		} else if (cfg->framing) {
+			ops = load_one(&framing);
+		}
+	}
 	if (!ops || ops->abi != CE_ABI || !ops->create || !ops->process || !ops->destroy) return NULL;
 	struct cdn_effects *s = calloc(1, sizeof(*s));
 	if (!s) return NULL;
 	s->cfg = *cfg; s->ops = ops;
 	s->bytes = (size_t)cfg->width * cfg->height * 3 / 2;
+	if (framing_alone) {
+		s->cfg.background = 0;           /* no backend: frame only */
+		s->cfg.replacement[0] = 0;
+	}
+	if (frame_ops) {
+		s->frame_ops = frame_ops;
+		s->cfg.framing = 0;              /* the backend does the background */
+		s->frame_cfg = *cfg;
+		s->frame_cfg.background = 0;     /* the framing plugin frames */
+		s->frame_cfg.replacement[0] = 0;
+		if (!(s->tmp = malloc(s->bytes))) { free(s); return NULL; }
+	}
 	atomic_init(&s->stop, 0);
 	atomic_init(&s->input.read, 0); atomic_init(&s->input.write, 0);
 	atomic_init(&s->output.read, 0); atomic_init(&s->output.write, 0);
@@ -118,6 +173,7 @@ struct cdn_effects *cdn_effects_new(const struct ce_config *cfg, const struct ce
 	return s;
 fail:
 	for (unsigned i = 0; i < QUEUE; i++) { free(s->input.slots[i].data); free(s->output.slots[i].data); }
+	free(s->tmp);
 	free(s);
 	return NULL;
 }
@@ -129,6 +185,7 @@ void cdn_effects_free(struct cdn_effects *s)
 	pthread_join(s->worker, NULL);
 	sem_destroy(&s->wake);
 	for (unsigned i = 0; i < QUEUE; i++) { free(s->input.slots[i].data); free(s->output.slots[i].data); }
+	free(s->tmp);
 	free(s);
 }
 int cdn_effects_submit(struct cdn_effects *s, const struct cdn_frame *in, uint64_t pts, uint64_t seq)
