@@ -90,10 +90,13 @@ face model (MIT, OpenCV model zoo, see `data/framing/README.md`) to
 - All constants are in `struct cdn_framing_params` (`src/framing/framing.h`);
   there are no per-board tables.
 
-It does framing only. Streams with only framing load it in preference to the
-companion backend below; streams that also ask for background blur or
-replacement load the companion backend, and fall back to this plugin (framing
-without the background effect) when that is not installed. Cost on a 1080p
+It does framing only, and it is the only plugin framing is claimed for: the
+companion backend's ABI cannot say whether it frames. Streams with only framing
+use this plugin; streams that also ask for background blur or replacement run
+the companion backend for the background and then this plugin for the framing,
+and frame without the background effect when the backend is not installed.
+`camera.framing.supported` is true only where the board data declares framing
+and this plugin is installed. Cost on a 1080p
 stream: about 3 ms per frame on one x86 core for the crop and scale, and a few
 ms per detection on the detector thread.
 

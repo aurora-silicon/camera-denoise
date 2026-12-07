@@ -237,8 +237,8 @@ static double mono_ms(void)
 	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
-/* Framing is offered only where the board declares it and a plugin that can
- * frame is installed, so a build without the plugin never accepts it. */
+/* Framing is offered only where the board declares it and the framing plugin
+ * is installed, so a build without it never accepts framing. */
 static int framing_supported(const struct app *a)
 {
 	return a->cfg.framing.supported && cdn_effects_framing_available();

@@ -13,6 +13,6 @@ int cdn_effects_submit(struct cdn_effects *, const struct cdn_frame *, uint64_t 
 /* Take the newest complete frame, retaining its original presentation time.
  * 0 means pending/late: caller drops this output, never uses a stale mask. */
 int cdn_effects_take(struct cdn_effects *, struct cdn_frame *, uint64_t *pts, uint64_t *seq);
-/* Whether a plugin that can frame is installed (main loop only). */
+/* Whether the framing plugin is installed (main loop only). */
 int cdn_effects_framing_available(void);
 #endif

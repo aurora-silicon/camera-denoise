@@ -132,6 +132,10 @@ test('config', executable('test_config', 'tests/test_config.c', dependencies : c
   args : [meson.current_build_dir(), files('data/boards.conf')])
 
 test('effects', executable('test_effects', 'tests/test_effects.c', dependencies : core_dep))
+chain_bg = shared_module('chain-background', 'tests/chain-plugin.c', name_prefix : '')
+chain_fr = shared_module('chain-framing', 'tests/chain-plugin.c', name_prefix : '', c_args : ['-DROLE_FRAMING'])
+test('effects-chain', executable('test_effects_chain', 'tests/test_effects_chain.c', dependencies : core_dep),
+  args : [chain_bg.full_path(), chain_fr.full_path()])
 
 # Center Stage framing: the window logic and NV12 scaler are plain C and
 # always tested; the effects plugin with the YuNet face detector needs OpenCV.
