@@ -58,7 +58,8 @@ int main(int argc, char **argv)
 	static const struct pw_stream_events events={PW_VERSION_STREAM_EVENTS,.param_changed=format,.process=process};
 	struct pw_properties *props=pw_properties_new(PW_KEY_NODE_NAME,f.sink?"effects-test-sink":"camera-effects-fixture",
 		PW_KEY_MEDIA_CLASS,f.sink?"Video/Sink":"Video/Source",PW_KEY_MEDIA_TYPE,"Video",
-		PW_KEY_MEDIA_CATEGORY,f.sink?"Playback":"Capture","api.v4l2.cap.driver","apple-isp",NULL);
+		PW_KEY_MEDIA_CATEGORY,f.sink?"Playback":"Capture","api.v4l2.cap.driver","apple-isp",
+		"api.v4l2.path",f.sink?NULL:"/dev/null",NULL);
 	f.stream=pw_stream_new_simple(pw_main_loop_get_loop(f.loop),"effects fixture",props,&events,&f);
 	uint8_t buf[512];struct spa_pod_builder b=SPA_POD_BUILDER_INIT(buf,sizeof(buf));
 	struct spa_video_info_raw info={.format=SPA_VIDEO_FORMAT_NV12,.size={64,32},.framerate={30,1}};

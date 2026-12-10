@@ -883,6 +883,9 @@ static int cam_publish(struct cam *c)
 				  OWN_PROP, "output", NULL);
 	if (!c->app->stream_name)
 		pw_properties_set(props, OWN_PROP ".source", c->src_name);
+	/* the device this picture comes from, for per-device capture ownership */
+	if (c->v4l2_path[0])
+		pw_properties_set(props, OWN_PROP ".source-path", c->v4l2_path);
 	effect_capabilities(c, props);
 	c->out = pw_stream_new(c->app->core, "camera-denoise", props);
 	if (!c->out)
