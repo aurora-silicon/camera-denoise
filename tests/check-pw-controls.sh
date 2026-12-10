@@ -30,6 +30,15 @@ for i in $(seq 1 100); do
     sleep .05
 done
 test -n "$a" && test -n "$b"
+# Each output names the device it reads, for per-device capture ownership.
+pw-dump > "$work/dump.json"
+python3 - "$work/dump.json" <<'PY'
+import json, sys
+nodes = {o["info"]["props"].get("node.name"): o["info"]["props"] for o in json.load(open(sys.argv[1])) if o.get("type") == "PipeWire:Interface:Node"}
+for n in ("aurora_camera_denoise.callA.camera-effects-fixture", "aurora_camera_denoise.callB.camera-effects-fixture"):
+    assert nodes[n].get("aurora.camera-denoise.source-path") == "/dev/null", (n, nodes[n].get("aurora.camera-denoise.source-path"))
+print("PASS: outputs name their source device")
+PY
 pw-cli enum-params "$a" Props > "$work/A-off.txt"
 pw-cli enum-params "$b" Props > "$work/B-off.txt"
 pw-cli set-param "$a" Props '{ params = [ "camera.background" "blur" ] }'
