@@ -166,6 +166,25 @@ int main(int argc, char **argv)
 			CHECK(!strcmp(c.board, "apple,j616s"));
 		}
 
+		/* The K114s has the same sensor: before detection it gets the same profile. */
+		{
+			char compat_k114s[512];
+			struct cdn_config sens;
+
+			snprintf(compat_k114s, sizeof(compat_k114s), "%s/compat-k114s", dir);
+			f = fopen(compat_k114s, "wb");
+			fwrite("apple,k114s\0apple,t6050\0apple,arm-platform\0", 1, 43, f);
+			fclose(f);
+			CHECK(cdn_config_load_sensor(&sens, "imx958-uw", compat_k114s, shipped, NULL, 0) == 0);
+			CHECK(!strcmp(sens.board, "sensor:imx958-uw"));
+			CHECK(cdn_config_load_sensor(&c, NULL, compat_k114s, shipped, NULL, 0) == 0);
+			CHECK(!strcmp(c.board, "apple,k114s"));
+			CHECK(c.trig.enter_gain == sens.trig.enter_gain &&
+			      c.trig.exit_gain == sens.trig.exit_gain);
+			CHECK(c.framing.supported && c.framing.maximum == sens.framing.maximum &&
+			      c.framing.default_zoom == sens.framing.default_zoom);
+		}
+
 		/* Sensor section wins over [<compatible>] fallback; unknown sensor falls back. */
 		CHECK(cdn_config_load_sensor(&c, "imx958-uw", compat, shipped, NULL, 0) == 0);
 		CHECK(!strcmp(c.board, "sensor:imx958-uw") && c.trig.enter_gain == 3584);
