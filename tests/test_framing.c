@@ -332,6 +332,33 @@ static void test_nonfinite_and_bounds(void)
 		run_frame(&r, bad_faces, (unsigned)(sizeof(bad_faces) / sizeof(bad_faces[0])), i);
 	CHECK(isfinite(r.w.x) && isfinite(r.w.y) && isfinite(r.w.w) && isfinite(r.w.h));
 	CHECK(fabs(r.w.x - baseline.x) < 1e-6 && fabs(r.w.w - baseline.w) < 1e-6);
+
+	/* hits saturates at UINT32_MAX instead of wrapping back to 0. */
+	run_init(&r, 0);
+	const struct cdn_face ok_face = { 0.30f, 0.30f, 0.06f, 0.11f, 0.95f };
+	r.f.hits = UINT32_MAX;
+	r.pts += FRAME_NS;
+	cdn_framer_faces(&r.f, &ok_face, 1, r.pts);
+	CHECK(r.f.hits == UINT32_MAX && r.f.have_faces == 1 && r.f.last_face == r.pts);
+
+	/* NULL and uninitialized scaler/framer arguments must not crash. */
+	cdn_framer_faces(&r.f, NULL, 3, r.pts);
+	CHECK(r.f.hits == 0);
+	cdn_framing_params_default(NULL);
+	cdn_framer_init(NULL, NULL, 1920, 1080, 1, 3, 1.5f, 0);
+	cdn_framer_reset(NULL);
+	cdn_framer_faces(NULL, &ok_face, 1, r.pts);
+	cdn_framer_step(NULL, r.pts, &r.w);
+	cdn_framer_step(&r.f, r.pts, NULL);
+	cdn_framer_goal(NULL, &r.w);
+	cdn_framer_goal(&r.f, NULL);
+	CHECK(cdn_scaler_init(NULL, 64, 48) != 0);
+	cdn_scaler_free(NULL);
+	struct cdn_scaler uninit = { 0 };
+	uint8_t dummy_in[64 * 48 * 3 / 2] = { 0 }, dummy_out[64 * 48 * 3 / 2] = { 0 };
+	const struct cdn_window valid_win = { 0, 0, 64, 48 };
+	cdn_nv12_crop_scale(&uninit, dummy_in, dummy_out, &valid_win);
+	cdn_nv12_crop_scale(NULL, dummy_in, dummy_out, &valid_win);
 }
 
 int main(void)
