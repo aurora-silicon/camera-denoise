@@ -170,30 +170,36 @@ if PermissionManager ~= nil and SimpleEventHook ~= nil then
     return access
   end
 
+  -- Leave PW_ID_ANY untouched when Perm.INVALID is available because the portal
+  -- restricts default permissions on the remotes it hands to apps (mirroring
+  -- WirePlumber's find-portal-access.lua). Older WirePlumber releases with
+  -- PermissionManager (0.5.14-0.5.15) do not define Perm.INVALID (nil), where
+  -- passing nil raises a Lua runtime error; fall back to Perm.ALL there.
+  local portal_passthrough = Perm.INVALID or Perm.ALL
   portal_pm = PermissionManager ()
-  portal_pm:set_default_permissions (Perm.ALL)
+  portal_pm:set_default_permissions (portal_passthrough)
 
   portal_pm:add_interest_match (
     function (_, client, object)
-      if is_raw_hidden (object) then
-        return Perm.NONE
-      end
-
-      if pps_plugin == nil then
-        return Perm.ALL
-      end
-
       if client:get_property ("pipewire.access.portal.is_portal") == "yes" then
-        return Perm.ALL
+        return portal_passthrough
       end
 
       local app_id = client:get_property ("pipewire.access.portal.app_id")
-      if app_id == nil or app_id == "" then
-        return Perm.ALL
+      if app_id == nil then
+        return portal_passthrough
       end
 
       local media_roles = client:get_property ("pipewire.access.portal.media_roles")
       if media_roles == nil or not has_camera_role (media_roles) then
+        return portal_passthrough
+      end
+
+      if is_raw_hidden (object) then
+        return Perm.NONE
+      end
+
+      if app_id == "" or pps_plugin == nil then
         return Perm.ALL
       end
 
