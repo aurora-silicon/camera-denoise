@@ -7,6 +7,8 @@
 
 void cdn_framing_params_default(struct cdn_framing_params *p)
 {
+	if (!p)
+		return;
 	*p = (struct cdn_framing_params) {
 		/* 320 px is YuNet's native input class: a face 1 m from a laptop
 		 * ultra-wide is still ~20 px wide there. 10 Hz is every third frame at
@@ -77,6 +79,8 @@ static void set_axis(struct cdn_axis *a, double v)
 
 void cdn_framer_reset(struct cdn_framer *f)
 {
+	if (!f)
+		return;
 	set_axis(&f->cx, 0.5);
 	set_axis(&f->cy, 0.5);
 	set_axis(&f->lz, log(rest_zoom(f)));
@@ -89,6 +93,8 @@ void cdn_framer_init(struct cdn_framer *f, const struct cdn_framing_params *p,
 		     uint32_t width, uint32_t height, float zoom_min, float zoom_max,
 		     float zoom_default, float zoom_manual)
 {
+	if (!f)
+		return;
 	memset(f, 0, sizeof(*f));
 	if (p) f->p = *p;
 	else cdn_framing_params_default(&f->p);
@@ -109,6 +115,10 @@ static void rest_goal(struct cdn_framer *f)
 
 void cdn_framer_faces(struct cdn_framer *f, const struct cdn_face *faces, unsigned n, uint64_t pts)
 {
+	if (!f)
+		return;
+	if (!faces)
+		n = 0;
 	const struct cdn_framing_params *p = &f->p;
 	double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
 	unsigned used = 0;
@@ -130,7 +140,9 @@ void cdn_framer_faces(struct cdn_framer *f, const struct cdn_face *faces, unsign
 		f->hits = 0;
 		return;
 	}
-	if (++f->hits < p->confirm)
+	if (f->hits < UINT32_MAX)
+		f->hits++;
+	if (f->hits < p->confirm)
 		return;
 	f->have_faces = 1;
 	f->last_face = pts;
@@ -190,6 +202,8 @@ static void window_of(const struct cdn_framer *f, double cx, double cy, double l
 
 void cdn_framer_step(struct cdn_framer *f, uint64_t pts, struct cdn_window *w)
 {
+	if (!f || !w)
+		return;
 	const struct cdn_framing_params *p = &f->p;
 	double dt = 0;
 	if (f->started && pts > f->last_pts)
@@ -215,11 +229,15 @@ void cdn_framer_step(struct cdn_framer *f, uint64_t pts, struct cdn_window *w)
 
 void cdn_framer_goal(const struct cdn_framer *f, struct cdn_window *w)
 {
+	if (!f || !w)
+		return;
 	window_of(f, f->cx.goal, f->cy.goal, f->lz.goal, w);
 }
 
 int cdn_scaler_init(struct cdn_scaler *s, uint32_t width, uint32_t height)
 {
+	if (!s)
+		return -1;
 	memset(s, 0, sizeof(*s));
 	if (width < 2 || height < 2 || ((width | height) & 1) ||
 	    width > (uint32_t)INT_MAX - 2 || height > (uint32_t)INT_MAX)
@@ -238,6 +256,8 @@ int cdn_scaler_init(struct cdn_scaler *s, uint32_t width, uint32_t height)
 
 void cdn_scaler_free(struct cdn_scaler *s)
 {
+	if (!s)
+		return;
 	free(s->xi);
 	free(s->xf);
 	free(s->row);
@@ -301,6 +321,9 @@ static void scale_plane(struct cdn_scaler *s, const uint8_t *src, uint8_t *dst,
 void cdn_nv12_crop_scale(struct cdn_scaler *s, const uint8_t *in, uint8_t *out,
 			 const struct cdn_window *win)
 {
+	if (!s || !s->xi || !s->xf || !s->row || s->width < 2 || s->height < 2 ||
+	    !in || !out || !win)
+		return;
 	const int w = (int)s->width, h = (int)s->height;
 	const size_t luma = (size_t)w * h;
 	double ww = isfinite(win->w) ? clampd(win->w, 1, w) : w;

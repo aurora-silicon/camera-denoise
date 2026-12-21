@@ -6,9 +6,11 @@
  *
  * test_framing_detector MODEL [PLUGIN.so] [FRAMES]
  * prints the per-frame cost at 1920x1080 for detect and other frames. */
+#include "../src/backend.h"
 #include "../src/camera_effects.h"
 #include "../src/framing/framing.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -187,6 +189,67 @@ int main(int argc, char **argv)
 	if (s) {
 		CHECK(ops->process(s, in, out, pts) == 0);
 		CHECK(out[(H / 2) * W + W / 2 + 75] == 235 && out[(H / 2) * W + W / 2 + 85] != 235);
+		ops->destroy(s);
+	}
+
+	/* Reset clears stale input timestamps: a post-reset pts=0 frame followed
+	 * immediately by a higher pts must not jump by (pts - pre_reset_in_last)
+	 * and trigger a spurious second detection. */
+	cfg.zoom = 0;
+	cfg.background = 0;
+	struct cdn_framing_params slow_inline = inline_params;
+	slow_inline.detect_interval = 10.0f;
+	s = cdn_framing_create(&cfg, argv[1], &slow_inline);
+	CHECK(s);
+	if (s) {
+		CHECK(ops->process(s, in, out, 100000000ull) == 0);
+		ops->reset(s);
+		unsigned before_det = 0;
+		cdn_framing_stats(s, &before_det, &faces, &detect_ms);
+		CHECK(ops->process(s, in, out, 0) == 0);
+		CHECK(ops->process(s, in, out, 20000000000ull) == 0);
+		cdn_framing_stats(s, &detections, &faces, &detect_ms);
+		CHECK(detections == before_det + 1);
+		ops->destroy(s);
+	}
+
+	/* Invalid dimensions, model paths, and framing params are rejected cleanly. */
+	struct ce_config bad_cfg = cfg;
+	bad_cfg.width = CDN_MAX_FRAME_DIM + 2;
+	CHECK(!cdn_framing_create(&bad_cfg, argv[1], &inline_params));
+	bad_cfg = cfg;
+	bad_cfg.height = CDN_MAX_FRAME_DIM + 2;
+	CHECK(!cdn_framing_create(&bad_cfg, argv[1], &inline_params));
+	CHECK(!cdn_framing_create(&cfg, "", &inline_params));
+	struct cdn_framing_params bad_p = inline_params;
+	bad_p.detect_interval = NAN;
+	CHECK(!cdn_framing_create(&cfg, argv[1], &bad_p));
+	bad_p = inline_params;
+	bad_p.detect_interval = -1.0f;
+	CHECK(!cdn_framing_create(&cfg, argv[1], &bad_p));
+	bad_p = inline_params;
+	bad_p.score_threshold = NAN;
+	CHECK(!cdn_framing_create(&cfg, argv[1], &bad_p));
+	bad_p = inline_params;
+	bad_p.nms_threshold = 2.0f;
+	CHECK(!cdn_framing_create(&cfg, argv[1], &bad_p));
+	bad_p = inline_params;
+	bad_p.max_faces = 0;
+	CHECK(!cdn_framing_create(&cfg, argv[1], &bad_p));
+
+	/* NULL arguments to plugin ops and stats helpers are handled safely. */
+	s = cdn_framing_create(&cfg, argv[1], &inline_params);
+	CHECK(s);
+	if (s) {
+		CHECK(ops->process(NULL, in, out, pts) == -EINVAL);
+		CHECK(ops->process(s, NULL, out, pts) == -EINVAL);
+		CHECK(ops->process(s, in, NULL, pts) == -EINVAL);
+		ops->reset(NULL);
+		cdn_framing_idle(NULL);
+		cdn_framing_stats(NULL, &detections, &faces, &detect_ms);
+		detections = 999;
+		cdn_framing_stats(s, &detections, NULL, NULL);
+		CHECK(detections == 0);
 		ops->destroy(s);
 	}
 	free(in); free(out);

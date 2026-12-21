@@ -13,6 +13,7 @@
  * passes through, or is framed when framing is also on). C++ only because
  * OpenCV is; the exported entry point is C. */
 extern "C" {
+#include "../backend.h"
 #include "../camera_effects.h"
 #include "framing.h"
 }
@@ -22,6 +23,7 @@ extern "C" {
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -105,6 +107,8 @@ void run_detector(state *s, const cv::Mat &luma, std::vector<cdn_face> &out)
 	cv::cvtColor(luma, bgr, cv::COLOR_GRAY2BGR);
 	s->detector->detect(bgr, faces);
 	out.clear();
+	if (faces.empty() || faces.type() != CV_32F || faces.cols < 15 || s->dw <= 0 || s->dh <= 0)
+		return;
 	for (int i = 0; i < faces.rows && i < 64; i++) {
 		const float *r = faces.ptr<float>(i);
 		out.push_back(cdn_face { r[0] / s->dw, r[1] / s->dh, r[2] / s->dw, r[3] / s->dh, r[14] });
@@ -178,7 +182,21 @@ void destroy(void *opaque)
 
 void *create_with(const ce_config *c, const char *model, const cdn_framing_params *params)
 {
-	if (!c || c->abi != CE_ABI || c->width < 2 || c->height < 2 || ((c->width | c->height) & 1))
+	if (!c || c->abi != CE_ABI || c->width < 2 || c->height < 2 ||
+	    c->width > CDN_MAX_FRAME_DIM || c->height > CDN_MAX_FRAME_DIM ||
+	    ((c->width | c->height) & 1) || !model || !*model)
+		return nullptr;
+	cdn_framing_params validated;
+	if (params)
+		validated = *params;
+	else
+		cdn_framing_params_default(&validated);
+	if (!std::isfinite(validated.detect_interval) || validated.detect_interval < 0.0f ||
+	    !std::isfinite(validated.score_threshold) || validated.score_threshold < 0.0f ||
+	    validated.score_threshold > 1.0f ||
+	    !std::isfinite(validated.nms_threshold) || validated.nms_threshold < 0.0f ||
+	    validated.nms_threshold > 1.0f ||
+	    validated.max_faces == 0 || validated.max_faces > (uint32_t)INT_MAX)
 		return nullptr;
 	struct stat st;
 	if (stat(model, &st)) {
@@ -189,7 +207,7 @@ void *create_with(const ce_config *c, const char *model, const cdn_framing_param
 	if (!s)
 		return nullptr;
 	s->cfg = *c;
-	cdn_framer_init(&s->framer, params, c->width, c->height, c->zoom_min, c->zoom_max,
+	cdn_framer_init(&s->framer, &validated, c->width, c->height, c->zoom_min, c->zoom_max,
 			c->zoom_default, c->zoom);
 	if (cdn_scaler_init(&s->scaler, c->width, c->height)) {
 		delete s;
@@ -228,6 +246,8 @@ void *create(const ce_config *c)
 int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 {
 	state *s = static_cast<state *>(opaque);
+	if (!s || !in || !out)
+		return -EINVAL;
 	pts = timeline(s, pts);
 	const size_t bytes = (size_t)s->cfg.width * s->cfg.height * 3 / 2;
 	if (!s->cfg.framing) {
@@ -266,8 +286,12 @@ int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 			prepare(s, in);
 			auto t0 = std::chrono::steady_clock::now();
 			run_detector(s, s->small, s->faces);
-			s->detect_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-			s->detections++;
+			double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+			{
+				std::lock_guard<std::mutex> lock(s->mu);
+				s->detect_ms += ms;
+				s->detections++;
+			}
 			s->last_detect = pts;
 			s->detected = true;
 			cdn_framer_faces(&s->framer, s->faces.data(), (unsigned)s->faces.size(), pts);
@@ -276,7 +300,10 @@ int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 		fprintf(stderr, "camera-framing: %s\n", e.what());
 		return -EIO;
 	}
-	s->found = (unsigned)s->faces.size();
+	{
+		std::lock_guard<std::mutex> lock(s->mu);
+		s->found = (unsigned)s->faces.size();
+	}
 	cdn_window w;
 	cdn_framer_step(&s->framer, pts, &w);
 	cdn_nv12_crop_scale(&s->scaler, in, out, &w);
@@ -286,12 +313,25 @@ int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 void reset(void *opaque)
 {
 	state *s = static_cast<state *>(opaque);
+	if (!s)
+		return;
 	std::lock_guard<std::mutex> lock(s->mu);
 	cdn_framer_reset(&s->framer);
 	s->generation++; /* drop a detection of the old timeline */
+	if (s->pending) {
+		s->pending = false;
+		s->busy = false;
+		s->wake.notify_all();
+	}
 	s->t_started = false;
+	s->t_last = 0;
+	s->in_last = 0;
+	s->wall_last = 0;
+	s->last_detect = 0;
 	s->ready = false;
+	s->failed = false;
 	s->detected = false;
+	s->found = 0;
 	s->faces.clear();
 }
 
@@ -310,6 +350,8 @@ void *cdn_framing_create(const struct ce_config *c, const char *model, const str
 void cdn_framing_idle(void *opaque)
 {
 	state *s = static_cast<state *>(opaque);
+	if (!s)
+		return;
 	std::unique_lock<std::mutex> lock(s->mu);
 	s->wake.wait(lock, [s] { return !s->busy; });
 }
@@ -317,10 +359,15 @@ void cdn_framing_idle(void *opaque)
 void cdn_framing_stats(void *opaque, unsigned *detections, unsigned *faces, double *detect_ms)
 {
 	state *s = static_cast<state *>(opaque);
+	if (!s)
+		return;
 	std::lock_guard<std::mutex> lock(s->mu);
-	*detections = s->detections;
-	*faces = s->found;
-	*detect_ms = s->detect_ms;
+	if (detections)
+		*detections = s->detections;
+	if (faces)
+		*faces = s->found;
+	if (detect_ms)
+		*detect_ms = s->detect_ms;
 }
 
 __attribute__((visibility("default"))) const struct ce_ops *camera_effects_entry(void)
