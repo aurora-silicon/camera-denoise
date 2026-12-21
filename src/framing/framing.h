@@ -81,16 +81,31 @@ void cdn_framer_step(struct cdn_framer *, uint64_t pts_ns, struct cdn_window *);
 /* Current goal as a window (for tests and logs). */
 void cdn_framer_goal(const struct cdn_framer *, struct cdn_window *);
 
-/* Bilinear crop + scale of a tightly packed NV12 frame: the window of `in`
- * becomes the whole of `out` (same width x height). The scratch buffers come
- * from cdn_scaler_init. */
+struct cdn_hw_scaler;
+
+/* Crop + scale of a tightly packed NV12 frame: the window of `in` becomes the
+ * whole of `out` (same width x height). The CPU scratch buffers come from
+ * cdn_scaler_init / cdn_scaler_init_hw; cdn_scaler_init_hw also opens a V4L2
+ * M2M hardware crop+scale device when available and falls back to CPU when
+ * unavailable or out of hardware bounds. */
 struct cdn_scaler {
 	uint32_t width, height;
 	int32_t *xi;    /* per output column: left source index */
 	uint16_t *xf;   /* per output column: weight of the right sample, /256 */
 	uint16_t *row;  /* vertically blended source row */
+	struct cdn_hw_scaler *hw;
+	struct cdn_window last_req;
+	struct cdn_window cur_win;
+	uint32_t settled_frames;
+	int have_prev;
+	int hw_engaged;
 };
 int cdn_scaler_init(struct cdn_scaler *, uint32_t width, uint32_t height);
+int cdn_scaler_init_hw(struct cdn_scaler *, uint32_t width, uint32_t height,
+		       uint32_t matrix, uint32_t full_range);
+int cdn_scaler_using_hw(const struct cdn_scaler *);
+int cdn_scaler_select_window(struct cdn_scaler *, const struct cdn_window *req,
+			     struct cdn_window *eff_out);
 void cdn_scaler_free(struct cdn_scaler *);
 void cdn_nv12_crop_scale(struct cdn_scaler *, const uint8_t *in, uint8_t *out,
 			 const struct cdn_window *);
@@ -101,6 +116,7 @@ void *cdn_framing_create(const struct ce_config *, const char *model,
 			 const struct cdn_framing_params *);
 void cdn_framing_idle(void *);
 void cdn_framing_stats(void *, unsigned *detections, unsigned *faces, double *detect_ms);
+int cdn_framing_using_hw(void *);
 #ifdef __cplusplus
 }
 #endif

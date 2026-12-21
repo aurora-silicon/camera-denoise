@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "framing.h"
+#include "hw_scaler.h"
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -263,10 +264,25 @@ int cdn_scaler_init(struct cdn_scaler *s, uint32_t width, uint32_t height)
 	return 0;
 }
 
+int cdn_scaler_init_hw(struct cdn_scaler *s, uint32_t width, uint32_t height,
+		       uint32_t matrix, uint32_t full_range)
+{
+	if (cdn_scaler_init(s, width, height))
+		return -1;
+	s->hw = cdn_hw_scaler_open(width, height, matrix, full_range);
+	return 0;
+}
+
+int cdn_scaler_using_hw(const struct cdn_scaler *s)
+{
+	return s && cdn_hw_scaler_active(s->hw) ? 1 : 0;
+}
+
 void cdn_scaler_free(struct cdn_scaler *s)
 {
 	if (!s)
 		return;
+	cdn_hw_scaler_close(s->hw);
 	free(s->xi);
 	free(s->xf);
 	free(s->row);
@@ -327,6 +343,132 @@ static void scale_plane(struct cdn_scaler *s, const uint8_t *src, uint8_t *dst,
 	}
 }
 
+static int win_close(const struct cdn_window *a, const struct cdn_window *b, double eps)
+{
+	return fabs(a->x - b->x) <= eps && fabs(a->y - b->y) <= eps &&
+	       fabs(a->w - b->w) <= eps && fabs(a->h - b->h) <= eps;
+}
+
+static double step_toward(double cur, double goal, double max_step)
+{
+	double d = goal - cur;
+
+	if (d > max_step)
+		return cur + max_step;
+	if (d < -max_step)
+		return cur - max_step;
+	return goal;
+}
+
+static struct cdn_window clamp_win(uint32_t width, uint32_t height,
+				   const struct cdn_window *win)
+{
+	double w = (double)width, h = (double)height;
+	double ww = isfinite(win->w) ? clampd(win->w, 1, w) : w;
+	double wh = isfinite(win->h) ? clampd(win->h, 1, h) : h;
+	double x0 = isfinite(win->x) ? clampd(win->x, 0, w - ww) : 0;
+	double y0 = isfinite(win->y) ? clampd(win->y, 0, h - wh) : 0;
+
+	return (struct cdn_window){ x0, y0, ww, wh };
+}
+
+/*
+ * V4L2 NV12 crop rectangles are aligned to even pixels, so engaging hardware
+ * while panning or zooming introduces 2 px stepping and zoom jitter. Keep
+ * moving frames on the 1/256-pixel CPU scaler; once the requested window has
+ * been stationary for two frames, glide each edge onto the nearest even-aligned
+ * hardware rectangle at <= 0.25 output pixels per frame and then switch to
+ * hardware with zero step. Leaving hardware follows the new motion immediately
+ * while bleeding off the <= 1 px snap offset at the same rate.
+ */
+int cdn_scaler_select_window(struct cdn_scaler *s, const struct cdn_window *win,
+			     struct cdn_window *eff_out)
+{
+	static const double move_eps = 1e-3;
+	static const double snap_eps = 1e-6;
+	static const double max_out_slew = 0.25;
+	struct cdn_window req = clamp_win(s->width, s->height, win);
+	struct cdn_window snap = { 0 };
+	int have_snap;
+
+	if (!cdn_hw_scaler_active(s->hw)) {
+		s->last_req = req;
+		s->cur_win = req;
+		s->have_prev = 1;
+		s->settled_frames = 0;
+		s->hw_engaged = 0;
+		*eff_out = req;
+		return 0;
+	}
+
+	have_snap = cdn_hw_scaler_snap(s->hw, &req, &snap);
+	if (!s->have_prev) {
+		s->have_prev = 1;
+		s->last_req = req;
+		s->cur_win = req;
+		if (have_snap && win_close(&req, &snap, snap_eps)) {
+			s->cur_win = snap;
+			s->settled_frames = 2;
+			s->hw_engaged = 1;
+			*eff_out = snap;
+			return 1;
+		}
+		s->settled_frames = 0;
+		s->hw_engaged = 0;
+		*eff_out = req;
+		return 0;
+	}
+
+	int moved = !win_close(&req, &s->last_req, move_eps);
+	double dl = req.x - s->last_req.x;
+	double dt = req.y - s->last_req.y;
+	double dr = (req.x + req.w) - (s->last_req.x + s->last_req.w);
+	double db = (req.y + req.h) - (s->last_req.y + s->last_req.h);
+
+	double l = s->cur_win.x + dl;
+	double t = s->cur_win.y + dt;
+	double r = (s->cur_win.x + s->cur_win.w) + dr;
+	double b = (s->cur_win.y + s->cur_win.h) + db;
+
+	struct cdn_window goal;
+
+	if (moved || !have_snap) {
+		s->settled_frames = 0;
+		goal = req;
+	} else {
+		if (s->settled_frames < 2)
+			s->settled_frames++;
+		goal = s->settled_frames >= 2 ? snap : req;
+	}
+
+	double zoom_x = (double)s->width / fmax(1.0, req.w);
+	double zoom_y = (double)s->height / fmax(1.0, req.h);
+	double slew_x = max_out_slew / fmax(1.0, zoom_x);
+	double slew_y = max_out_slew / fmax(1.0, zoom_y);
+
+	l = step_toward(l, goal.x, slew_x);
+	r = step_toward(r, goal.x + goal.w, slew_x);
+	t = step_toward(t, goal.y, slew_y);
+	b = step_toward(b, goal.y + goal.h, slew_y);
+
+	struct cdn_window cur = clamp_win(s->width, s->height,
+		&(struct cdn_window){ l, t, fmax(1.0, r - l), fmax(1.0, b - t) });
+
+	s->last_req = req;
+	s->cur_win = cur;
+
+	if (!moved && s->settled_frames >= 2 && have_snap &&
+	    win_close(&cur, &snap, snap_eps)) {
+		s->cur_win = snap;
+		s->hw_engaged = 1;
+		*eff_out = snap;
+		return 1;
+	}
+	s->hw_engaged = 0;
+	*eff_out = cur;
+	return 0;
+}
+
 void cdn_nv12_crop_scale(struct cdn_scaler *s, const uint8_t *in, uint8_t *out,
 			 const struct cdn_window *win)
 {
@@ -335,14 +477,16 @@ void cdn_nv12_crop_scale(struct cdn_scaler *s, const uint8_t *in, uint8_t *out,
 		return;
 	const int w = (int)s->width, h = (int)s->height;
 	const size_t luma = (size_t)w * h;
-	double ww = isfinite(win->w) ? clampd(win->w, 1, w) : w;
-	double wh = isfinite(win->h) ? clampd(win->h, 1, h) : h;
-	double x0 = isfinite(win->x) ? clampd(win->x, 0, w - ww) : 0;
-	double y0 = isfinite(win->y) ? clampd(win->y, 0, h - wh) : 0;
-	if (x0 == 0 && y0 == 0 && ww == w && wh == h) {
+	struct cdn_window eff;
+	int use_hw = cdn_scaler_select_window(s, win, &eff);
+
+	if (eff.x == 0 && eff.y == 0 && eff.w == w && eff.h == h) {
 		memcpy(out, in, luma * 3 / 2);
 		return;
 	}
-	scale_plane(s, in, out, w, h, 1, x0, y0, ww, wh);
-	scale_plane(s, in + luma, out + luma, w / 2, h / 2, 2, x0 / 2, y0 / 2, ww / 2, wh / 2);
+	if (use_hw && cdn_hw_scaler_crop_scale(s->hw, in, out, &eff) == 0)
+		return;
+	scale_plane(s, in, out, w, h, 1, eff.x, eff.y, eff.w, eff.h);
+	scale_plane(s, in + luma, out + luma, w / 2, h / 2, 2,
+		    eff.x / 2, eff.y / 2, eff.w / 2, eff.h / 2);
 }

@@ -209,10 +209,13 @@ void *create_with(const ce_config *c, const char *model, const cdn_framing_param
 	s->cfg = *c;
 	cdn_framer_init(&s->framer, &validated, c->width, c->height, c->zoom_min, c->zoom_max,
 			c->zoom_default, c->zoom);
-	if (cdn_scaler_init(&s->scaler, c->width, c->height)) {
+	if (cdn_scaler_init_hw(&s->scaler, c->width, c->height, c->matrix, c->full_range)) {
 		delete s;
 		return nullptr;
 	}
+	if (cdn_scaler_using_hw(&s->scaler))
+		fprintf(stderr, "camera-framing: using V4L2 M2M hardware scaler (%ux%u)\n",
+			c->width, c->height);
 	const cdn_framing_params &p = s->framer.p;
 	s->async = p.detect_async;
 	s->dw = (int)std::min(std::max(p.detect_width, 32u), c->width);
@@ -368,6 +371,12 @@ void cdn_framing_stats(void *opaque, unsigned *detections, unsigned *faces, doub
 		*faces = s->found;
 	if (detect_ms)
 		*detect_ms = s->detect_ms;
+}
+
+int cdn_framing_using_hw(void *opaque)
+{
+	state *s = static_cast<state *>(opaque);
+	return s ? cdn_scaler_using_hw(&s->scaler) : 0;
 }
 
 __attribute__((visibility("default"))) const struct ce_ops *camera_effects_entry(void)
