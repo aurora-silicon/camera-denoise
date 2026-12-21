@@ -127,7 +127,8 @@ static void *work(void *opaque)
 struct cdn_effects *cdn_effects_new(const struct ce_config *cfg, const struct ce_ops *ops)
 {
 	if (!cfg || cfg->abi != CE_ABI || cfg->width < 2 || cfg->height < 2 ||
-		cfg->width > 4096 || cfg->height > 2160 || ((cfg->width | cfg->height)&1)) return NULL;
+		cfg->width > CDN_MAX_FRAME_DIM || cfg->height > CDN_MAX_FRAME_DIM ||
+		((cfg->width | cfg->height) & 1)) return NULL;
 	const struct ce_ops *frame_ops = NULL;
 	int framing_alone = 0;
 	if (!ops) {

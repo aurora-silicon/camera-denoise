@@ -121,6 +121,7 @@ void cdn_framer_faces(struct cdn_framer *f, const struct cdn_face *faces, unsign
 		n = 0;
 	const struct cdn_framing_params *p = &f->p;
 	double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+	double fy0 = INFINITY, fy1 = -INFINITY;
 	unsigned used = 0;
 	for (unsigned i = 0; i < n; i++) {
 		const struct cdn_face *c = &faces[i];
@@ -134,6 +135,8 @@ void cdn_framer_faces(struct cdn_framer *f, const struct cdn_face *faces, unsign
 		x1 = fmax(x1, cx + c->w * p->hs_width / 2);
 		y0 = fmin(y0, c->y - c->h * p->hs_above);
 		y1 = fmax(y1, c->y + c->h * (1 + p->hs_below));
+		fy0 = fmin(fy0, c->y);
+		fy1 = fmax(fy1, c->y + c->h);
 		used++;
 	}
 	if (!used) {
@@ -158,6 +161,12 @@ void cdn_framer_faces(struct cdn_framer *f, const struct cdn_face *faces, unsign
 	if (fabs(lz - f->lz.goal) > p->deadzone_zoom)
 		f->lz.goal = lz;
 	double zg = exp(f->lz.goal);
+	/* When the crop is shorter than the head-and-shoulders box (e.g. tight
+	 * manual zoom), preserve headroom above the face union first, then trim
+	 * headroom smoothly toward the face-union centre before clipping the chin. */
+	double half = 0.5 / zg;
+	double ty_cap = fmax(y0 + half, fmin(fy1 - half, (fy0 + fy1) / 2));
+	ty = fmin(ty, ty_cap);
 	tx = clamp_centre(tx, zg);
 	ty = clamp_centre(ty, zg);
 	if (fabs(tx - f->cx.goal) > p->deadzone_pan / zg)

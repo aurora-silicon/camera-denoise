@@ -113,5 +113,19 @@ int main(void)
 	cdn_effects_free(a); cdn_effects_free(b);
 	assert(atomic_load(&resets)==before); /* Ordinary admission drops preserve crop history. */
 	assert(atomic_load(&calls)>=4);
+	/* Full-sensor tall modes (e.g. 2880x2880 and 3040x2880) are accepted up to
+	 * CDN_MAX_FRAME_DIM, while dimensions past CDN_MAX_FRAME_DIM are rejected. */
+	const struct ce_config tall_square = {.abi=CE_ABI,.width=2880,.height=2880,.framing=1};
+	struct cdn_effects *t1 = cdn_effects_new(&tall_square, &ops);
+	assert(t1 != NULL);
+	cdn_effects_free(t1);
+	const struct ce_config tall_wide = {.abi=CE_ABI,.width=3040,.height=2880,.framing=1};
+	struct cdn_effects *t2 = cdn_effects_new(&tall_wide, &ops);
+	assert(t2 != NULL);
+	cdn_effects_free(t2);
+	const struct ce_config too_tall = {.abi=CE_ABI,.width=64,.height=CDN_MAX_FRAME_DIM + 2,.framing=1};
+	assert(cdn_effects_new(&too_tall, &ops) == NULL);
+	const struct ce_config too_wide = {.abi=CE_ABI,.width=CDN_MAX_FRAME_DIM + 2,.height=64,.framing=1};
+	assert(cdn_effects_new(&too_wide, &ops) == NULL);
 	return 0;
 }

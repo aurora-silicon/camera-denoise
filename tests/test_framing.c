@@ -288,6 +288,52 @@ static void test_manual_and_limits(void)
 	CHECK(fabs(cx(&r.w) - before) <= r.f.p.pan_speed * r.f.p.max_step * 1920 + 1e-6);
 }
 
+/* Tight manual zoom must preserve headroom above the face rather than staying
+ * anchored on the head-and-shoulders midpoint below the chin, and at extreme
+ * zoom must trim headroom smoothly toward the face-union centre without
+ * clipping forehead or chin. */
+static void test_tight_zoom_headroom(void)
+{
+	struct run r;
+	const struct cdn_face face = { 0.40f, 0.30f, 0.14f, 0.25f, 0.95f };
+	const double fy0 = face.y * 1080.0;
+	const double fy1 = (face.y + face.h) * 1080.0;
+	const double y0 = (face.y - face.h * 0.6) * 1080.0;
+
+	/* 1.4x, 2.0x, 2.5x: crop height >= fy1 - y0, so full headroom y0 fits. */
+	const float fit_zooms[] = { 1.4f, 2.0f, 2.5f };
+	for (size_t k = 0; k < sizeof(fit_zooms) / sizeof(fit_zooms[0]); k++) {
+		run_init(&r, fit_zooms[k]);
+		for (unsigned i = 0; i < 180; i++) run_frame(&r, &face, 1, i);
+		CHECK(r.w.y <= y0 + 1.0);
+		CHECK(r.w.y + r.w.h >= fy1 - 1.0);
+	}
+
+	/* 3.0x: crop height (360 px) < fy1 - y0 (432 px) but > face height (270 px);
+	 * headroom shrinks smoothly while keeping both forehead and chin in view. */
+	run_init(&r, 3.0f);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, &face, 1, i);
+	CHECK(r.w.y < fy0 - 1.0);
+	CHECK(r.w.y + r.w.h >= fy1 - 1.0);
+
+	/* 5.0x: crop shorter than face height; centre on face union. */
+	cdn_framer_init(&r.f, NULL, 1920, 1080, 1.0f, 5.0f, 1.5f, 5.0f);
+	r.pts = 1000000000ull;
+	cdn_framer_step(&r.f, r.pts, &r.w);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, &face, 1, i);
+	CHECK(fabs(cy(&r.w) - (fy0 + fy1) / 2.0) < 1.0);
+
+	/* Two people at different heights under tight zoom: both faces stay in view. */
+	const struct cdn_face two[2] = {
+		{ 0.30f, 0.22f, 0.08f, 0.14f, 0.95f },
+		{ 0.55f, 0.42f, 0.08f, 0.14f, 0.95f },
+	};
+	run_init(&r, 2.4f);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, two, 2, i);
+	CHECK(r.w.y <= two[0].y * 1080.0 + 1.0);
+	CHECK(r.w.y + r.w.h >= (two[1].y + two[1].h) * 1080.0 - 1.0);
+}
+
 static void test_nonfinite_and_bounds(void)
 {
 	struct cdn_scaler s;
@@ -372,6 +418,7 @@ int main(void)
 	test_overshoot();
 	test_lost();
 	test_manual_and_limits();
+	test_tight_zoom_headroom();
 	test_nonfinite_and_bounds();
 	if (failures) fprintf(stderr, "%d failures\n", failures);
 	return failures != 0;
