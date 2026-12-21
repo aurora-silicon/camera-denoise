@@ -358,6 +358,23 @@ static bool compute_crop_rect(uint32_t w, uint32_t h,
 	return true;
 }
 
+bool cdn_hw_scaler_snap(const struct cdn_hw_scaler *hw,
+			const struct cdn_window *win,
+			struct cdn_window *snapped)
+{
+	struct v4l2_rect r;
+
+	if (!cdn_hw_scaler_active(hw) || !win || !snapped)
+		return false;
+	if (!compute_crop_rect(hw->w, hw->h, win, &r))
+		return false;
+	snapped->x = (double)r.left;
+	snapped->y = (double)r.top;
+	snapped->w = (double)r.width;
+	snapped->h = (double)r.height;
+	return true;
+}
+
 static int apply_crop(struct cdn_hw_scaler *hw, const struct v4l2_rect *want)
 {
 	struct v4l2_selection sel = {
@@ -569,6 +586,16 @@ bool cdn_hw_scaler_active(const struct cdn_hw_scaler *hw)
 bool cdn_hw_scaler_live_crop(const struct cdn_hw_scaler *hw)
 {
 	(void)hw;
+	return false;
+}
+
+bool cdn_hw_scaler_snap(const struct cdn_hw_scaler *hw,
+			const struct cdn_window *win,
+			struct cdn_window *snapped)
+{
+	(void)hw;
+	(void)win;
+	(void)snapped;
 	return false;
 }
 

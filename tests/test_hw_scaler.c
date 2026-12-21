@@ -427,6 +427,7 @@ static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 #define munmap mock_munmap
 #define poll mock_poll
 #include "../src/framing/hw_scaler.c"
+#include "../src/framing/framing.c"
 #undef glob
 #undef globfree
 #undef open
@@ -585,11 +586,118 @@ static void test_disable_and_error_cleanup(void)
 	free(out);
 }
 
+/* Verify the reviewer's smoothness and drift constraints on a 1920x1080 30 fps
+ * Center Stage sequence: pan a face from x=0.40 to 0.52, let it settle onto
+ * hardware, then zoom by shrinking the face from w=0.10 to 0.075 and settle
+ * again. Moving frames must stay on the sub-pixel CPU path, hardware must
+ * engage once stationary, and the drift between rendered and requested window
+ * must never step by more than 0.30 output pixels between consecutive frames.
+ */
+static void test_smooth_pan_zoom_and_drift_limit(void)
+{
+	const uint32_t w = 1920, h = 1080;
+	const uint64_t dt_ns = 33333333ULL; /* 30 fps */
+	struct cdn_framing_params p;
+	struct cdn_framer f;
+	struct cdn_scaler s;
+
+	mock_reset();
+	cdn_framing_params_default(&p);
+	cdn_framer_init(&f, &p, w, h, 1.0f, 3.0f, 1.5f, 0.0f);
+	CHECK(cdn_scaler_init_hw(&s, w, h, 709, 0) == 0);
+	CHECK(cdn_scaler_using_hw(&s) == 1);
+
+	/* Fixed scene point on the initial face centre (x=0.45, y=0.45). */
+	const double pt_x = 0.45 * w, pt_y = 0.45 * h;
+	double prev_err_l = 0, prev_err_r = 0, prev_err_t = 0, prev_err_b = 0;
+	int have_err = 0;
+	unsigned moving_hw = 0, settled_hw = 0;
+	double max_step_err = 0.0, max_pan_zoom_pt_err = 0.0;
+	struct cdn_window prev_req = { 0 };
+	int have_req = 0;
+
+	uint64_t pts = 0;
+	for (int frame = 0; frame < 420; frame++, pts += dt_ns) {
+		struct cdn_face face;
+
+		if (frame < 90) {
+			/* Initial face at x=0.40, w=0.10 until settled */
+			face = (struct cdn_face){ 0.40f, 0.40f, 0.10f, 0.16f, 0.95f };
+		} else if (frame < 210) {
+			/* Pan face from 0.40 to 0.52 and let it settle */
+			face = (struct cdn_face){ 0.52f, 0.40f, 0.10f, 0.16f, 0.95f };
+		} else {
+			/* Shrink face from 0.10 to 0.075 (zoom in) and settle */
+			face = (struct cdn_face){ 0.5325f, 0.42f, 0.075f, 0.12f, 0.95f };
+		}
+		if (frame % 3 == 0)
+			cdn_framer_faces(&f, &face, 1, pts);
+
+		struct cdn_window req, eff;
+
+		cdn_framer_step(&f, pts, &req);
+		int use_hw = cdn_scaler_select_window(&s, &req, &eff);
+		int moving = have_req && !win_close(&req, &prev_req, 1e-3);
+
+		if (moving && use_hw)
+			moving_hw++;
+		if (!moving && use_hw)
+			settled_hw++;
+
+		/* Output-pixel error of all 4 edges relative to requested window. */
+		double sx = (double)w / req.w, sy = (double)h / req.h;
+		double err_l = (eff.x - req.x) * sx;
+		double err_r = ((eff.x + eff.w) - (req.x + req.w)) * sx;
+		double err_t = (eff.y - req.y) * sy;
+		double err_b = ((eff.y + eff.h) - (req.y + req.h)) * sy;
+
+		if (have_err) {
+			double d = fmax(fmax(fabs(err_l - prev_err_l), fabs(err_r - prev_err_r)),
+					fmax(fabs(err_t - prev_err_t), fabs(err_b - prev_err_b)));
+			if (d > max_step_err)
+				max_step_err = d;
+		}
+		prev_err_l = err_l;
+		prev_err_r = err_r;
+		prev_err_t = err_t;
+		prev_err_b = err_b;
+		have_err = 1;
+
+		/* Fixed-point drift during active pan tail and zoom (after initial settle). */
+		if (moving && (frame >= 100 && frame < 190)) {
+			double out_req = (pt_x - req.x) / req.w * w;
+			double out_eff = (pt_x - eff.x) / eff.w * w;
+			double pe = fabs(out_eff - out_req);
+			if (pe > max_pan_zoom_pt_err)
+				max_pan_zoom_pt_err = pe;
+		}
+		(void)pt_y;
+
+		/* Total drift on every frame stays within 1 source pixel per edge. */
+		CHECK(fabs(eff.x - req.x) <= 1.0 + 1e-6);
+		CHECK(fabs((eff.x + eff.w) - (req.x + req.w)) <= 1.0 + 1e-6);
+		CHECK(fabs(eff.y - req.y) <= 1.0 + 1e-6);
+		CHECK(fabs((eff.y + eff.h) - (req.y + req.h)) <= 1.0 + 1e-6);
+
+		prev_req = req;
+		have_req = 1;
+	}
+
+	CHECK(moving_hw == 0);
+	CHECK(settled_hw > 100);
+	CHECK(max_step_err <= 0.30);
+	CHECK(max_pan_zoom_pt_err <= 0.50);
+
+	cdn_scaler_free(&s);
+	CHECK(live_fds == 0 && live_maps == 0);
+}
+
 int main(void)
 {
 	test_live_crop_and_cache();
 	test_ebusy_stream_toggle_fallback();
 	test_disable_and_error_cleanup();
+	test_smooth_pan_zoom_and_drift_limit();
 	if (fails)
 		fprintf(stderr, "%d failures\n", fails);
 	return fails != 0;

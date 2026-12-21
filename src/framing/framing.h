@@ -94,11 +94,18 @@ struct cdn_scaler {
 	uint16_t *xf;   /* per output column: weight of the right sample, /256 */
 	uint16_t *row;  /* vertically blended source row */
 	struct cdn_hw_scaler *hw;
+	struct cdn_window last_req;
+	struct cdn_window cur_win;
+	uint32_t settled_frames;
+	int have_prev;
+	int hw_engaged;
 };
 int cdn_scaler_init(struct cdn_scaler *, uint32_t width, uint32_t height);
 int cdn_scaler_init_hw(struct cdn_scaler *, uint32_t width, uint32_t height,
 		       uint32_t matrix, uint32_t full_range);
 int cdn_scaler_using_hw(const struct cdn_scaler *);
+int cdn_scaler_select_window(struct cdn_scaler *, const struct cdn_window *req,
+			     struct cdn_window *eff_out);
 void cdn_scaler_free(struct cdn_scaler *);
 void cdn_nv12_crop_scale(struct cdn_scaler *, const uint8_t *in, uint8_t *out,
 			 const struct cdn_window *);

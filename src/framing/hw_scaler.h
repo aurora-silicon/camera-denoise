@@ -22,6 +22,13 @@ struct cdn_hw_scaler *cdn_hw_scaler_open(uint32_t width, uint32_t height,
 					 uint32_t matrix, uint32_t full_range);
 void cdn_hw_scaler_close(struct cdn_hw_scaler *hw);
 
+/* Compute the even-aligned hardware crop rectangle for @win inside [0..w, 0..h].
+ * Returns true if the window fits hardware bounds (min size and 4x ratio).
+ */
+bool cdn_hw_scaler_snap(const struct cdn_hw_scaler *hw,
+			const struct cdn_window *win,
+			struct cdn_window *snapped);
+
 /* Crop @win from tightly packed NV12 @in and scale to @width x @height in @out.
  * Returns 0 on success, -ERANGE when @win is outside hardware bounds (caller
  * should fall back to CPU for this frame), or a negative errno on device error
