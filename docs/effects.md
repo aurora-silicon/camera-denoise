@@ -107,8 +107,14 @@ face model (MIT, OpenCV model zoo, see `data/framing/README.md`) to
   picture and it never swings past the target. Two seconds without a face eases
   back to the default zoom at the frame centre.
 - The window is cropped from the delivered wide frame and scaled back to the
-  stream size (bilinear, NV12), on the CPU. The kernel ISP cannot crop or pan a
-  live stream, so this is digital zoom: higher zoom means softer pictures.
+  stream size (NV12). When a V4L2 M2M multiplanar NV12 scaler with crop
+  selection is present (such as `apple-scaler`), the plugin uses it for
+  hardware crop and polyphase scaling and falls back to the CPU bilinear
+  scaler when no device is available, a crop falls outside hardware bounds,
+  or `CDN_FRAMING_NO_HW_SCALER=1` is set. The kernel ISP cannot crop or pan a
+  live stream, so this is digital zoom: higher zoom means softer pictures,
+  though the hardware polyphase filter preserves noticeably more detail than
+  CPU bilinear.
 - All constants are in `struct cdn_framing_params` (`src/framing/framing.h`);
   there are no per-board tables.
 

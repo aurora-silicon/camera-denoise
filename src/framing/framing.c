@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "framing.h"
+#include "hw_scaler.h"
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -236,8 +237,23 @@ int cdn_scaler_init(struct cdn_scaler *s, uint32_t width, uint32_t height)
 	return 0;
 }
 
+int cdn_scaler_init_hw(struct cdn_scaler *s, uint32_t width, uint32_t height,
+		       uint32_t matrix, uint32_t full_range)
+{
+	if (cdn_scaler_init(s, width, height))
+		return -1;
+	s->hw = cdn_hw_scaler_open(width, height, matrix, full_range);
+	return 0;
+}
+
+int cdn_scaler_using_hw(const struct cdn_scaler *s)
+{
+	return s && cdn_hw_scaler_active(s->hw) ? 1 : 0;
+}
+
 void cdn_scaler_free(struct cdn_scaler *s)
 {
+	cdn_hw_scaler_close(s->hw);
 	free(s->xi);
 	free(s->xf);
 	free(s->row);
@@ -311,6 +327,9 @@ void cdn_nv12_crop_scale(struct cdn_scaler *s, const uint8_t *in, uint8_t *out,
 		memcpy(out, in, luma * 3 / 2);
 		return;
 	}
+	if (cdn_hw_scaler_active(s->hw) &&
+	    cdn_hw_scaler_crop_scale(s->hw, in, out, win) == 0)
+		return;
 	scale_plane(s, in, out, w, h, 1, x0, y0, ww, wh);
 	scale_plane(s, in + luma, out + luma, w / 2, h / 2, 2, x0 / 2, y0 / 2, ww / 2, wh / 2);
 }

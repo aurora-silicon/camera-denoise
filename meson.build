@@ -148,11 +148,16 @@ test('effects-chain', executable('test_effects_chain', 'tests/test_effects_chain
 
 # Center Stage framing: the window logic and NV12 scaler are plain C and
 # always tested; the effects plugin with the YuNet face detector needs OpenCV.
-framing_core = static_library('cdn-framing', 'src/framing/framing.c',
+framing_core = static_library('cdn-framing',
+  'src/framing/framing.c', 'src/framing/hw_scaler.c',
   dependencies : m, pic : true, gnu_symbol_visibility : 'hidden')
 framing_core_dep = declare_dependency(link_with : framing_core, dependencies : m)
 test('framing', executable('test_framing', 'tests/test_framing.c',
   dependencies : framing_core_dep))
+if host_machine.system() == 'linux' and cc.has_header('linux/videodev2.h')
+  test('framing-hw-scaler', executable('test_hw_scaler', 'tests/test_hw_scaler.c',
+    dependencies : m))
+endif
 sha256sum = find_program('sha256sum', required : false)
 if sha256sum.found()
   test('framing-model', sha256sum, args : ['-c', 'face_detection_yunet_2023mar.onnx.sha256'],
