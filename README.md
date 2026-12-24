@@ -15,13 +15,12 @@ A low-light stage joins in on top when a backend plugin such as the Neural Engin
 
 It also requires a frame rate of 30 fps or less, and fades out over 30 frames instead of switching off. Below the levels the low-light stage is off and only the temporal filter runs.
 
-The levels are board data in `/usr/share/aurora-camera-denoise/boards.conf`, keyed by the device-tree compatible. Boards without data get the temporal filter only, unless you set `mode = on`.
+The levels are board data in `/usr/share/aurora-camera-denoise/boards.conf`, keyed by the camera's sensor, the device-tree compatible or, for Center Stage cameras, the device-tree property `apple,center-stage`. Boards without data get the temporal filter only, unless you set `mode = on`.
 
 | Board | On at gain | Off below | Noise on / off |
 | --- | --- | --- | --- |
 | MacBook Neo (`apple,j700`) | 2304 (9x) | 1792 (7x) | 7 / 5 |
-| MacBook Pro 16-inch M4 Pro (`apple,j616s`) | 3584 (14x) | 2816 (11x) | 7 / 5 |
-| MacBook Pro 14-inch M5 Pro (`apple,k114s`) | 3584 (14x) | 2816 (11x) | 7 / 5 |
+| Macs with a Center Stage camera (`sensor:imx958-uw`, `of:apple,center-stage`) | 3584 (14x) | 2816 (11x) | 7 / 5 |
 
 Kernels without the gain report fall back to the noise signal alone.
 
