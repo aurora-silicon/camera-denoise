@@ -75,6 +75,9 @@ if pipewire.found()
     dependencies : [core_dep, pipewire]))
   test('formats', executable('test_formats', 'tests/test_formats.c', 'src/pipewire-frame.c',
     dependencies : [core_dep, pipewire]))
+  test('late-camera', executable('test_late_camera', 'tests/test_late_camera.c',
+    'src/ctl.c', 'src/pipewire-frame.c', dependencies : [core_dep, pipewire]),
+    args : [meson.current_build_dir()])
 endif
 
 # The encoder MCTF temporal backend (V4L2 mem2mem, with the scaler's

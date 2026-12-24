@@ -151,6 +151,7 @@ struct app {
 static void cam_stop_input(struct cam *c);
 static int cam_start_input(struct cam *c);
 static void refresh_cam_sensor(struct cam *c);
+static void apply_config_to_cams(struct app *a);
 
 /* ---------------------------------------------------------------------- */
 
@@ -1046,6 +1047,25 @@ static void cam_destroy(struct cam *c)
 	free(c);
 }
 
+/*
+ * Nothing makes this service wait for the camera driver. If it started first,
+ * load_config() found no camera to take a profile from, so look again when one
+ * appears. All cameras share one config: as on a reload, those that are already
+ * there get it too, and one that streams has its filter set up again.
+ */
+static void load_late_profile(struct app *a)
+{
+	char sensor[64];
+
+	if (a->cfg.board[0] || a->sensor[0])
+		return;
+	if (cdn_sysfs_find_sensor(NULL, a->cfg.drivers, sensor, sizeof(sensor)) ||
+	    cdn_sysfs_has_of_prop(NULL, a->cfg.drivers, "apple,center-stage")) {
+		if (load_config(a) == 0)
+			apply_config_to_cams(a);
+	}
+}
+
 static void on_global(void *data, uint32_t id, uint32_t perms, const char *type,
 		      uint32_t version, const struct spa_dict *props)
 {
@@ -1059,6 +1079,7 @@ static void on_global(void *data, uint32_t id, uint32_t perms, const char *type,
 	cls = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
 	if (!cls || strcmp(cls, "Video/Source") || spa_dict_lookup(props, OWN_PROP))
 		return;
+	load_late_profile(a);
 	/* no temporal filter, no session, nothing to decide on and not forced on:
 	 * leave cameras alone */
 	if (!a->stream_name && !a->cfg.temporal && a->cfg.mode != CDN_MODE_ON && !a->cfg.trig.enter_gain &&
