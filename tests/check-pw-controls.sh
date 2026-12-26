@@ -101,6 +101,26 @@ for i in $(seq 1 100); do if pw-link -i | grep -q effects-test-sink; then break;
 # Link by node: port names differ between PipeWire releases (out_0, capture_1).
 pw-link aurora_camera_denoise.callA.camera-effects-fixture effects-test-sink
 for i in $(seq 1 100); do if pw-link -i | grep -q aurora_camera_denoise.input; then break; fi; sleep .05; done
+# libwebrtc checks the role and description even for Stream/Input/Video.
+# Inspect the registry while the filter's on-demand input exists.
+pw-dump > "$work/streaming.json"
+python3 - "$work/streaming.json" <<'PY'
+import json, sys
+
+with open(sys.argv[1]) as f:
+    nodes = [o["info"]["props"] for o in json.load(f)
+             if o.get("type") == "PipeWire:Interface:Node"]
+
+def camera(props):
+    return props.get("media.role") == "Camera" and "node.description" in props
+
+inputs = [p for p in nodes if p.get("node.name") == "aurora_camera_denoise.input"]
+assert inputs, "capture stream missing"
+assert not any(map(camera, inputs)), "capture stream advertised as a camera"
+assert any(camera(p) and p.get("node.name") == "aurora_camera_denoise.callA.camera-effects-fixture"
+           for p in nodes), "filtered camera missing"
+print("PASS: only the output advertises a camera for callA")
+PY
 pw-link camera-effects-fixture aurora_camera_denoise.input
 wait "$sink"
 cat "$work/sink.log"
