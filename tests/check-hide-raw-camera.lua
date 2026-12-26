@@ -439,6 +439,15 @@ do
 
   -- 5. Filter restarts: raw hidden again, portal grant preserved
   nodes_om_ref:add (filter_node)
+  local portal_host_late = make_client {
+    ["pipewire.access"] = "portal",
+    ["pipewire.access.portal.app_id"] = "",
+    ["pipewire.access.portal.media_roles"] = "Camera",
+    ["application.name"] = "Firefox",
+  }
+  assert_eq (run_select_access (portal_hook, portal_host_late, nil), pm_portal, "late host portal -> portal_pm")
+  assert_eq (next (portal_host_late.perms), nil,
+    "no client permissions set by the hook when Perm.INVALID leaves PW_ID_ANY untouched")
   assert_eq (pm_default:eval (unrestricted, raw_node), Perm.NONE, "unrestricted raw re-hidden")
   assert_eq (pm_portal:eval (portal_host_firefox, raw_node), Perm.NONE, "host portal raw re-hidden")
   assert_eq (pm_portal:eval (portal_sandboxed_allowed, filter_node), Perm.ALL, "allowed portal filter kept")
@@ -575,11 +584,11 @@ do
 end
 
 -- ============================================================================
--- Suite 3: WirePlumber 0.5.14-0.5.15 PermissionManager (Perm.INVALID == nil)
+-- Suite 3: WirePlumber 0.5.14-0.5.19 PermissionManager (Perm.INVALID == nil)
 -- ============================================================================
 do
   Perm = { NONE = 0, RX = 5, ALL = 510 }
-  assert_eq (Perm.INVALID, nil, "WP 0.5.14-0.5.15 Perm.INVALID is nil")
+  assert_eq (Perm.INVALID, nil, "WP 0.5.14-0.5.19 Perm.INVALID is nil")
   Features = { ALL = 1 }
   Log = {
     open_topic = function ()
@@ -704,11 +713,46 @@ do
   assert_eq (pm_portal:eval (portal_daemon, raw_node), Perm.ALL,
     "wp0515 portal daemon passthrough while hidden")
 
+  -- The Perm.ALL default would show the hidden raw node to a Camera portal
+  -- client and remove it again in the same batch. The portal hook has to
+  -- deny it on the client before it hands out portal_pm.
+  local portal_hook = registered_hooks ["client/aurora-portal-camera-access"]
+  for _, c in ipairs { portal_host_cam, portal_allowed, portal_denied } do
+    assert_eq (c.perms [100], nil, "wp0515 raw untouched before select-access")
+    assert_eq (run_select_access (portal_hook, c, nil), pm_portal, "wp0515 camera portal -> portal_pm")
+    assert_eq (c.perms [100], "-", "wp0515 raw denied before portal_pm is attached")
+    assert_eq (c.perms [200], nil, "wp0515 filter left to portal_pm")
+  end
+  -- Clients portal_pm passes through keep seeing the raw node
+  for _, c in ipairs { portal_host_screencast, portal_no_appid, portal_no_roles } do
+    assert_eq (run_select_access (portal_hook, c, nil), pm_portal, "wp0515 other portal -> portal_pm")
+    assert_eq (c.perms [100], nil, "wp0515 raw not denied for a passthrough client")
+  end
+  assert_eq (run_select_access (portal_hook, portal_daemon, nil), nil, "wp0515 portal daemon untouched")
+  assert_eq (portal_daemon.perms [100], nil, "wp0515 raw not denied for the portal daemon")
+  -- A permission manager chosen by an earlier hook is left alone
+  local portal_other_pm = make_client {
+    ["pipewire.access"] = "portal",
+    ["pipewire.access.portal.app_id"] = "",
+    ["pipewire.access.portal.media_roles"] = "Camera",
+  }
+  local existing_pm = {}
+  assert_eq (run_select_access (portal_hook, portal_other_pm, existing_pm), existing_pm,
+    "wp0515 config PM preserved")
+  assert_eq (portal_other_pm.perms [100], nil, "wp0515 raw not denied under another PM")
+
   nodes_om_ref:remove (filter_node)
   assert_eq (pm_default:eval (unrestricted, raw_node), Perm.ALL, "wp0515 unrestricted raw restored")
   assert_eq (pm_portal:eval (portal_host_cam, raw_node), Perm.ALL, "wp0515 host camera raw restored")
   assert_eq (pm_portal:eval (portal_allowed, raw_node), Perm.ALL, "wp0515 allowed camera raw restored")
   assert_eq (pm_portal:eval (portal_denied, raw_node), Perm.NONE, "wp0515 denied camera stays denied")
+  local portal_late_cam = make_client {
+    ["pipewire.access"] = "portal",
+    ["pipewire.access.portal.app_id"] = "",
+    ["pipewire.access.portal.media_roles"] = "Camera",
+  }
+  assert_eq (run_select_access (portal_hook, portal_late_cam, nil), pm_portal, "wp0515 late camera portal -> portal_pm")
+  assert_eq (portal_late_cam.perms [100], nil, "wp0515 raw not denied while no filter runs")
 end
 
 -- ============================================================================
