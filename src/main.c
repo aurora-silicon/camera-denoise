@@ -650,7 +650,6 @@ static int cam_start_input(struct cam *c)
 				  PW_KEY_MEDIA_CATEGORY, "Capture",
 				  PW_KEY_MEDIA_ROLE, "Camera",
 				  PW_KEY_NODE_NAME, "aurora_camera_denoise.input",
-				  PW_KEY_NODE_DESCRIPTION, "Camera denoise input",
 				  PW_KEY_TARGET_OBJECT, c->src_name,
 				  PW_KEY_NODE_DONT_RECONNECT, "true",
 				  OWN_PROP, "input", NULL);
