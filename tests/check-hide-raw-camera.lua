@@ -53,10 +53,12 @@ local function interest_matches (interest, obj)
   return true
 end
 
-local function run_select_access (hook, client, initial_pm, effective_access)
+local function run_select_access (hook, client, initial_pm, effective_access,
+    default_permissions)
   local data = {
     ["permission-manager"] = initial_pm,
     ["effective-access"] = effective_access,
+    ["default-permissions"] = default_permissions,
   }
   local ev = {
     get_subject = function () return client end,
@@ -740,6 +742,16 @@ do
   assert_eq (run_select_access (portal_hook, portal_other_pm, existing_pm), existing_pm,
     "wp0515 config PM preserved")
   assert_eq (portal_other_pm.perms [100], nil, "wp0515 raw not denied under another PM")
+  -- With default permissions from a config rule, apply-access does not attach
+  -- portal_pm, so a denial here would outlive the filter
+  local portal_config_perms = make_client {
+    ["pipewire.access"] = "portal",
+    ["pipewire.access.portal.app_id"] = "",
+    ["pipewire.access.portal.media_roles"] = "Camera",
+  }
+  run_select_access (portal_hook, portal_config_perms, nil, nil, "all")
+  assert_eq (portal_config_perms.perms [100], nil,
+    "wp0515 raw not denied under config default permissions")
 
   nodes_om_ref:remove (filter_node)
   assert_eq (pm_default:eval (unrestricted, raw_node), Perm.ALL, "wp0515 unrestricted raw restored")

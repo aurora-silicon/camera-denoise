@@ -274,7 +274,10 @@ if PermissionManager ~= nil and SimpleEventHook ~= nil then
           is_exempt_client (p) then
         return
       end
-      if deny_raw_before_attach then
+      -- apply-access prefers default permissions set by a config rule and
+      -- then never attaches portal_pm, so nothing would lift the denial.
+      if deny_raw_before_attach and
+          event:get_data ("default-permissions") == nil then
         -- Same conditions as the raw-node branch of the portal_pm match
         local media_roles = client:get_property ("pipewire.access.portal.media_roles")
         if client:get_property ("pipewire.access.portal.app_id") ~= nil and
