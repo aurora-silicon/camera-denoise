@@ -70,9 +70,9 @@ without an image path leave the previous choices in place and log a diagnostic.
 Settings last for that output's lifetime. `camera.zoom = 0.0` means automatic
 zoom; framing starts at the board's default. Both effects can be combined.
 
-The existing `boards.conf`, selected by device-tree compatible, supplies stock
-framing capability and zoom bounds. The 12 MP ultra-wide front sensor
-(`[sensor:imx958-uw]`, and J616s for kernels without the sensor attribute) has
+The existing `boards.conf` supplies stock framing capability and zoom bounds.
+The 12 MP ultra-wide front sensor (`[sensor:imx958-uw]`, and
+`[of:apple,center-stage]` until the kernel has detected the sensor) has
 `framing-supported = true`, zoom 1.0–3.0 and default 1.5, from the stream
 geometry (see the comment in `boards.conf`). J700/Neo and unknown
 boards have no framing capability by default. On any board the user can opt in:
