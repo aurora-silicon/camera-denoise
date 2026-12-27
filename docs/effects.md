@@ -112,6 +112,7 @@ face model (MIT, OpenCV model zoo, see `data/framing/README.md`) to
   window settles and a V4L2 M2M multiplanar NV12 scaler with crop selection is
   present (such as `apple-scaler` on M5), it eases smoothly onto the nearest
   even-aligned hardware crop and switches to hardware polyphase scaling,
+  first waking the scaler in the background if it has powered down, and
   falling back to CPU when no device is available, a crop falls outside
   hardware bounds, or `CDN_FRAMING_NO_HW_SCALER=1` is set. The kernel ISP
   cannot crop or pan a live stream, so this is digital zoom: higher zoom means

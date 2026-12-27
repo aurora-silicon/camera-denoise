@@ -372,6 +372,13 @@ static struct cdn_window clamp_win(uint32_t width, uint32_t height,
 	return (struct cdn_window){ x0, y0, ww, wh };
 }
 
+/* The whole frame is only copied; anything else needs the hardware powered up. */
+static int hw_ready(struct cdn_scaler *s, const struct cdn_window *snap)
+{
+	return (snap->x == 0 && snap->y == 0 && snap->w == s->width && snap->h == s->height) ||
+	       cdn_hw_scaler_ready(s->hw, snap);
+}
+
 /*
  * V4L2 NV12 crop rectangles are aligned to even pixels, so engaging hardware
  * while panning or zooming introduces 2 px stepping and zoom jitter. Keep
@@ -409,9 +416,9 @@ int cdn_scaler_select_window(struct cdn_scaler *s, const struct cdn_window *win,
 		if (have_snap && win_close(&req, &snap, snap_eps)) {
 			s->cur_win = snap;
 			s->settled_frames = 2;
-			s->hw_engaged = 1;
+			s->hw_engaged = hw_ready(s, &snap);
 			*eff_out = snap;
-			return 1;
+			return s->hw_engaged;
 		}
 		s->settled_frames = 0;
 		s->hw_engaged = 0;
@@ -460,9 +467,9 @@ int cdn_scaler_select_window(struct cdn_scaler *s, const struct cdn_window *win,
 	if (!moved && s->settled_frames >= 2 && have_snap &&
 	    win_close(&cur, &snap, snap_eps)) {
 		s->cur_win = snap;
-		s->hw_engaged = 1;
+		s->hw_engaged = hw_ready(s, &snap);
 		*eff_out = snap;
-		return 1;
+		return s->hw_engaged;
 	}
 	s->hw_engaged = 0;
 	*eff_out = cur;

@@ -6,6 +6,7 @@
 #include <glob.h>
 #include <math.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -55,6 +56,7 @@ static struct mock_dev devs[MOCK_MAX_FDS];
 static int live_fds;
 static int live_maps;
 static bool reject_live_selection;
+static bool refuse_selection;
 static bool fail_reqbufs;
 static bool fail_querybuf_short;
 static bool bad_fmt_resp;
@@ -62,6 +64,7 @@ static bool dqbuf_error_flag;
 static int poll_eintr_once;
 static int poll_timeout;
 static uint32_t bpl_padding;
+static _Atomic bool hold_job; /* jobs take until this is cleared, like powered-down hardware */
 static int stat_s_selection;
 static int stat_streamon;
 static int stat_streamoff;
@@ -80,6 +83,7 @@ static void mock_reset(void)
 	live_fds = 0;
 	live_maps = 0;
 	reject_live_selection = false;
+	refuse_selection = false;
 	fail_reqbufs = false;
 	fail_querybuf_short = false;
 	bad_fmt_resp = false;
@@ -87,6 +91,7 @@ static void mock_reset(void)
 	poll_eintr_once = 0;
 	poll_timeout = 0;
 	bpl_padding = 0;
+	atomic_store(&hold_job, false);
 	stat_s_selection = 0;
 	stat_streamon = 0;
 	stat_streamoff = 0;
@@ -273,6 +278,10 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 			errno = ENOTTY;
 			return -1;
 		}
+		if (refuse_selection) {
+			errno = EINVAL;
+			return -1;
+		}
 		if (reject_live_selection && (d->streaming_out || d->streaming_cap)) {
 			errno = EBUSY;
 			return -1;
@@ -332,6 +341,8 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 			d->queued_cap = b->index;
 		} else {
 			d->queued_out = b->index;
+			while (atomic_load(&hold_job))
+				usleep(100);
 			run_mock_job(d);
 		}
 		return 0;
@@ -436,6 +447,12 @@ static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 #undef mmap
 #undef munmap
 #undef poll
+
+static void wait_woken(struct cdn_scaler *s)
+{
+	while (cdn_hw_scaler_active(s->hw) && s->hw->waking && !atomic_load(&s->hw->woke))
+		usleep(100);
+}
 
 static void fill_pattern(uint8_t *buf, uint32_t w, uint32_t h)
 {
@@ -639,6 +656,9 @@ static void test_smooth_pan_zoom_and_drift_limit(void)
 		int use_hw = cdn_scaler_select_window(&s, &req, &eff);
 		int moving = have_req && !win_close(&req, &prev_req, 1e-3);
 
+		/* This loop is far faster than a camera: let the wake-up finish. */
+		wait_woken(&s);
+
 		if (moving && use_hw)
 			moving_hw++;
 		if (!moving && use_hw)
@@ -692,8 +712,91 @@ static void test_smooth_pan_zoom_and_drift_limit(void)
 	CHECK(live_fds == 0 && live_maps == 0);
 }
 
+/* Waking the hardware takes about 100 ms. The frames of that time come from the
+ * CPU, in the same window, and none of them waits: here the wake-up never ends
+ * before the test says so, and waiting for it would hang. */
+static void test_wake_in_background(void)
+{
+	const uint32_t w = 640, h = 480;
+	const struct cdn_window win = { 100, 60, 320, 240 }, all = { 0, 0, 640, 480 };
+	uint8_t *in = malloc(w * h * 3 / 2), *out = malloc(w * h * 3 / 2);
+	struct cdn_window eff;
+	struct cdn_scaler s;
+
+	CHECK(in && out);
+	fill_pattern(in, w, h);
+	mock_reset();
+	atomic_store(&hold_job, true);
+	CHECK(cdn_scaler_init_hw(&s, w, h, 709, 0) == 0);
+	/* A whole frame is copied: no reason to wake anything. */
+	for (int i = 0; i < 5; i++)
+		cdn_nv12_crop_scale(&s, in, out, &all);
+	CHECK(!s.hw->waking);
+	for (int i = 0; i < 20; i++) {
+		cdn_nv12_crop_scale(&s, in, out, &win);
+		CHECK(!s.hw_engaged && win_close(&s.cur_win, &win, 1.0));
+	}
+	CHECK(s.hw->waking && win_close(&s.cur_win, &win, 1e-6));
+	atomic_store(&hold_job, false);
+	wait_woken(&s);
+	cdn_nv12_crop_scale(&s, in, out, &win);
+	CHECK(s.hw_engaged && !s.hw->waking && win_close(&s.cur_win, &win, 1e-6));
+
+	/* Idle for longer than it stays powered: the CPU again, then back. */
+	s.hw->last_use -= 2 * HW_AWAKE_MS;
+	CHECK(cdn_scaler_select_window(&s, &win, &eff) == 0 && win_close(&eff, &win, 1e-6));
+	wait_woken(&s);
+	CHECK(cdn_scaler_select_window(&s, &win, &eff) == 1);
+
+	/* A crop the device refuses is no reason to wake it for every frame: the
+	 * frame falls back to the CPU, the hardware stays in use. */
+	s.hw->last_use -= 2 * HW_AWAKE_MS;
+	refuse_selection = true;
+	const struct cdn_window other = { 120, 60, 320, 240 };
+	for (int i = 0; i < 20 && !s.hw->waking; i++)
+		cdn_nv12_crop_scale(&s, in, out, &other);
+	CHECK(s.hw->waking);
+	wait_woken(&s);
+	for (int i = 0; i < 5; i++) {
+		cdn_nv12_crop_scale(&s, in, out, &other);
+		CHECK(!s.hw->waking);
+	}
+	refuse_selection = false;
+	cdn_nv12_crop_scale(&s, in, out, &win);
+	CHECK(cdn_scaler_using_hw(&s) == 1);
+	for (int i = 0; i < 20 && !s.hw_engaged; i++) {
+		cdn_nv12_crop_scale(&s, in, out, &win);
+		wait_woken(&s);
+	}
+	CHECK(s.hw_engaged);
+
+	/* A device that fails while waking up stays off. */
+	s.hw->last_use -= 2 * HW_AWAKE_MS;
+	dqbuf_error_flag = true;
+	CHECK(cdn_scaler_select_window(&s, &win, &eff) == 0);
+	wait_woken(&s);
+	CHECK(cdn_scaler_select_window(&s, &win, &eff) == 0);
+	CHECK(cdn_scaler_using_hw(&s) == 0);
+	cdn_scaler_free(&s);
+	CHECK(live_fds == 0 && live_maps == 0);
+
+	/* Closed in the middle of waking up. */
+	mock_reset();
+	atomic_store(&hold_job, true);
+	CHECK(cdn_scaler_init_hw(&s, w, h, 709, 0) == 0);
+	for (int i = 0; i < 10; i++)
+		cdn_nv12_crop_scale(&s, in, out, &win);
+	CHECK(s.hw->waking);
+	atomic_store(&hold_job, false);
+	cdn_scaler_free(&s);
+	CHECK(live_fds == 0 && live_maps == 0);
+	free(in);
+	free(out);
+}
+
 int main(void)
 {
+	test_wake_in_background();
 	test_live_crop_and_cache();
 	test_ebusy_stream_toggle_fallback();
 	test_disable_and_error_cleanup();
