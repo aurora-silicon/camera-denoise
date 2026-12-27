@@ -244,6 +244,9 @@ void cdn_framer_goal(const struct cdn_framer *f, struct cdn_window *w)
 	window_of(f, f->cx.goal, f->cy.goal, f->lz.goal, w);
 }
 
+/* Readable entries behind the end of the blended row, for blend_row(). */
+#define ROW_PAD 16
+
 int cdn_scaler_init(struct cdn_scaler *s, uint32_t width, uint32_t height)
 {
 	if (!s)
@@ -256,8 +259,10 @@ int cdn_scaler_init(struct cdn_scaler *s, uint32_t width, uint32_t height)
 	s->height = height;
 	s->xi = malloc(sizeof(*s->xi) * (size_t)width);
 	s->xf = malloc(sizeof(*s->xf) * (size_t)width);
-	s->row = malloc(sizeof(*s->row) * ((size_t)width + 2));
-	if (!s->xi || !s->xf || !s->row) {
+	s->row = calloc((size_t)width + ROW_PAD, sizeof(*s->row));
+	s->at = malloc(2 * (size_t)width);
+	s->weight = malloc(sizeof(*s->weight) * (size_t)width);
+	if (!s->xi || !s->xf || !s->row || !s->at || !s->weight) {
 		cdn_scaler_free(s);
 		return -1;
 	}
@@ -286,6 +291,8 @@ void cdn_scaler_free(struct cdn_scaler *s)
 	free(s->xi);
 	free(s->xf);
 	free(s->row);
+	free(s->at);
+	free(s->weight);
 	memset(s, 0, sizeof(*s));
 }
 
@@ -301,6 +308,61 @@ static void tap(double origin, double scale, int o, int sn, int32_t *i, uint16_t
 	*f = (uint16_t)w;
 }
 
+#ifdef __aarch64__
+#include <arm_neon.h>
+/*
+ * The horizontal stage, eight bytes at a time, with the same result as the loops
+ * in scale_plane(). A window is never larger than the frame, so eight output
+ * samples need at most nine neighbouring row entries (four UV pairs: five) and
+ * rounding one more: a table lookup in sixteen entries reaches them all.
+ */
+/* For each output byte: which entry, as byte offsets from the first one of its
+ * group of eight (low byte first), and the weight of the entry's right neighbour. */
+static void blend_table(struct cdn_scaler *s, int w, int ch)
+{
+	for (int k = 0; k < w * ch / 8 * 8; k++) {
+		int at = (s->xi[k / ch] - s->xi[k / 8 * 8 / ch]) * ch + k % ch;
+		s->at[2 * k] = (uint8_t)(2 * at);
+		s->at[2 * k + 1] = (uint8_t)(2 * at + 1);
+		s->weight[k] = s->xf[k / ch];
+	}
+}
+
+/* Returns the output samples done; the caller does the rest. */
+static int blend_row(const struct cdn_scaler *s, uint8_t *restrict d, int w, int ch)
+{
+	const uint8x16_t right = vdupq_n_u8((uint8_t)(2 * ch));
+	const int n = w * ch / 8 * 8;
+
+	for (int k = 0; k < n; k += 8) {
+		const uint16_t *p = s->row + (size_t)s->xi[k / ch] * ch;
+		const uint8x16x2_t src = { { vreinterpretq_u8_u16(vld1q_u16(p)),
+					     vreinterpretq_u8_u16(vld1q_u16(p + 8)) } };
+		const uint8x16_t at = vld1q_u8(s->at + 2 * k);
+		const uint16x8_t f = vld1q_u16(s->weight + k), g = vsubq_u16(vdupq_n_u16(256), f);
+		const uint16x8_t l = vreinterpretq_u16_u8(vqtbl2q_u8(src, at));
+		const uint16x8_t r = vreinterpretq_u16_u8(vqtbl2q_u8(src, vaddq_u8(at, right)));
+		const uint32x4_t lo = vmlal_u16(vmull_u16(vget_low_u16(l), vget_low_u16(g)),
+						vget_low_u16(r), vget_low_u16(f));
+		const uint32x4_t hi = vmlal_high_u16(vmull_high_u16(l, g), r, f);
+
+		vst1_u8(d + k, vmovn_u16(vcombine_u16(vrshrn_n_u32(lo, 16), vrshrn_n_u32(hi, 16))));
+	}
+	return n / ch;
+}
+#else
+static void blend_table(struct cdn_scaler *s, int w, int ch)
+{
+	(void)s; (void)w; (void)ch;
+}
+
+static int blend_row(const struct cdn_scaler *s, uint8_t *d, int w, int ch)
+{
+	(void)s; (void)d; (void)w; (void)ch;
+	return 0;
+}
+#endif
+
 /* One plane of `ch` interleaved channels (1 = Y, 2 = UV), w x h samples. */
 static void scale_plane(struct cdn_scaler *s, const uint8_t *src, uint8_t *dst,
 			int w, int h, int ch, double x0, double y0, double ww, double wh)
@@ -311,6 +373,7 @@ static void scale_plane(struct cdn_scaler *s, const uint8_t *src, uint8_t *dst,
 	uint16_t *restrict xf = s->xf, *restrict row = s->row;
 	for (int o = 0; o < w; o++)
 		tap(x0, sx, o, w, &xi[o], &xf[o]);
+	blend_table(s, w, ch);
 	/* Source columns that any output sample touches, plus the right tap. */
 	const size_t lo = (size_t)xi[0] * ch;
 	const size_t hi = (size_t)(xi[w - 1] + 1 < w ? xi[w - 1] + 2 : w) * ch;
@@ -327,13 +390,14 @@ static void scale_plane(struct cdn_scaler *s, const uint8_t *src, uint8_t *dst,
 		if (hi == stride)
 			for (int c = 0; c < ch; c++)
 				row[stride + c] = row[stride - ch + c];
+		int o = blend_row(s, d, w, ch);
 		if (ch == 1) {
-			for (int o = 0; o < w; o++) {
+			for (; o < w; o++) {
 				uint32_t l = row[xi[o]], r = row[xi[o] + 1], f = xf[o];
 				d[o] = (uint8_t)((l * (256 - f) + r * f + 32768) >> 16);
 			}
 		} else {
-			for (int o = 0; o < w; o++) {
+			for (; o < w; o++) {
 				const uint16_t *p = row + (size_t)xi[o] * 2;
 				uint32_t f = xf[o];
 				d[2 * o] = (uint8_t)((p[0] * (256 - f) + p[2] * f + 32768) >> 16);
