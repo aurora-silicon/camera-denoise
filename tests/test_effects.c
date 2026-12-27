@@ -39,6 +39,18 @@ static int take(struct cdn_effects *s, struct cdn_frame *f, uint64_t *pts, uint6
 	}
 	return 0;
 }
+static _Atomic unsigned readies;
+static void count_ready(void *data)
+{
+	assert(!pthread_equal(pthread_self(), main_thread));
+	atomic_fetch_add((_Atomic unsigned *)data, 1);
+}
+static int wait_ready(unsigned n)
+{
+	struct timespec pause = {0,1000000};
+	for (unsigned i=0; i<1000 && atomic_load(&readies)<n; i++) nanosleep(&pause,NULL);
+	return atomic_load(&readies)==n;
+}
 int main(void)
 {
 	main_thread = pthread_self();
@@ -111,6 +123,20 @@ int main(void)
 	}
 	assert(seen && pts==2000200000);
 	cdn_effects_free(a); cdn_effects_free(b);
+	/* Each result is announced once it can be taken, without another frame,
+	 * and also when nobody took the earlier ones and the queue is full. */
+	cfg.background=1;
+	struct cdn_effects *r=cdn_effects_new(&cfg,&ops);
+	assert(r);
+	cdn_effects_on_ready(r,count_ready,&readies);
+	cdn_effects_on_ready(NULL,count_ready,&readies);
+	for (unsigned i=1;i<=8;i++) {
+		assert(cdn_effects_submit(r,&in,3000000000u+i,i) && wait_ready(i));
+		if (i==1) assert(cdn_effects_take(r,&out,&pts,&seq) && seq==1);
+	}
+	assert(cdn_effects_take(r,&out,&pts,&seq));
+	assert(!cdn_effects_take(r,&out,&pts,&seq));
+	cdn_effects_free(r);
 	assert(atomic_load(&resets)==before); /* Ordinary admission drops preserve crop history. */
 	assert(atomic_load(&calls)>=4);
 	/* Full-sensor tall modes (e.g. 2880x2880 and 3040x2880) are accepted up to

@@ -40,6 +40,12 @@ int cdn_hw_scaler_crop_scale(struct cdn_hw_scaler *hw, const uint8_t *in,
 /* True when the hardware scaler is open and healthy. */
 bool cdn_hw_scaler_active(const struct cdn_hw_scaler *hw);
 
+/* True when the hardware can take @win without a long wait. It powers down when
+ * idle, and the first frame after that takes about 100 ms (T8142): then this
+ * wakes it in the background and returns false until it is up, so the caller
+ * keeps using the CPU. After false, only call this function or close. */
+bool cdn_hw_scaler_ready(struct cdn_hw_scaler *hw, const struct cdn_window *win);
+
 /* True when live streaming VIDIOC_S_SELECTION succeeded without toggling streams. */
 bool cdn_hw_scaler_live_crop(const struct cdn_hw_scaler *hw);
 

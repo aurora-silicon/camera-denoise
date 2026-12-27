@@ -48,8 +48,9 @@ struct state {
 	cv::Ptr<cv::FaceDetectorYN> detector;
 	int dw = 0, dh = 0;
 	bool async = true;
+	cv::Mat small;             /* detect-size luma, of the side that detects */
 	/* Frame side */
-	cv::Mat small;
+	cv::Mat luma;
 	uint64_t last_detect = 0;
 	bool detected = false;
 	std::vector<cdn_face> faces;
@@ -100,11 +101,16 @@ uint64_t timeline(state *s, uint64_t pts)
 /* OpenCV's thread setting is process-wide: set it once, not per worker. */
 std::once_flag cv_threads_once;
 
-/* Run the network on a prepared detect-size luma picture. */
+/* Run the network on a frame's luma, downscaled to the detector size. The
+ * downscale is no small part of the work: 20 ms for 1080x1080 on T8142. */
 void run_detector(state *s, const cv::Mat &luma, std::vector<cdn_face> &out)
 {
 	cv::Mat bgr, faces;
-	cv::cvtColor(luma, bgr, cv::COLOR_GRAY2BGR);
+	cv::resize(luma, s->small, cv::Size(s->dw, s->dh), 0, 0, cv::INTER_AREA);
+	/* YuNet was trained on full-range pictures. */
+	if (!s->cfg.full_range)
+		s->small.convertTo(s->small, CV_8U, 255.0 / 219.0, -16.0 * 255.0 / 219.0);
+	cv::cvtColor(s->small, bgr, cv::COLOR_GRAY2BGR);
 	s->detector->detect(bgr, faces);
 	out.clear();
 	if (faces.empty() || faces.type() != CV_32F || faces.cols < 15 || s->dw <= 0 || s->dh <= 0)
@@ -151,16 +157,6 @@ void detector_thread(state *s)
 		}
 		s->wake.notify_all();
 	}
-}
-
-/* Downscale the luma to the detector size, full range. */
-void prepare(state *s, const uint8_t *in)
-{
-	cv::Mat y((int)s->cfg.height, (int)s->cfg.width, CV_8UC1, const_cast<uint8_t *>(in));
-	cv::resize(y, s->small, cv::Size(s->dw, s->dh), 0, 0, cv::INTER_AREA);
-	/* YuNet was trained on full-range pictures. */
-	if (!s->cfg.full_range)
-		s->small.convertTo(s->small, CV_8U, 255.0 / 219.0, -16.0 * 255.0 / 219.0);
 }
 
 void destroy(void *opaque)
@@ -260,6 +256,7 @@ int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 	/* 10 % slack so 10 Hz is every third frame at 30 fps, not every fourth. */
 	const double interval = s->framer.p.detect_interval * 0.9e9;
 	const bool due = !s->detected || pts < s->last_detect || (double)(pts - s->last_detect) >= interval;
+	const cv::Mat y((int)s->cfg.height, (int)s->cfg.width, CV_8UC1, const_cast<uint8_t *>(in));
 	try {
 		if (s->async) {
 			std::unique_lock<std::mutex> lock(s->mu);
@@ -274,10 +271,11 @@ int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 				lock.lock();
 			}
 			if (due && !s->busy) {
+				/* @in is only valid during this call. */
 				lock.unlock();
-				prepare(s, in);
+				y.copyTo(s->luma);
 				lock.lock();
-				std::swap(s->job, s->small);
+				std::swap(s->job, s->luma);
 				s->job_pts = pts;
 				s->job_generation = s->generation;
 				s->pending = s->busy = true;
@@ -286,9 +284,8 @@ int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 				s->wake.notify_all();
 			}
 		} else if (due) {
-			prepare(s, in);
 			auto t0 = std::chrono::steady_clock::now();
-			run_detector(s, s->small, s->faces);
+			run_detector(s, y, s->faces);
 			double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 			{
 				std::lock_guard<std::mutex> lock(s->mu);

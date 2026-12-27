@@ -112,6 +112,7 @@ face model (MIT, OpenCV model zoo, see `data/framing/README.md`) to
   window settles and a V4L2 M2M multiplanar NV12 scaler with crop selection is
   present (such as `apple-scaler` on M5), it eases smoothly onto the nearest
   even-aligned hardware crop and switches to hardware polyphase scaling,
+  first waking the scaler in the background if it has powered down, and
   falling back to CPU when no device is available, a crop falls outside
   hardware bounds, or `CDN_FRAMING_NO_HW_SCALER=1` is set. The kernel ISP
   cannot crop or pan a live stream, so this is digital zoom: higher zoom means
@@ -148,9 +149,10 @@ only after a stream explicitly requests an effect. `src/camera_effects.h` mirror
 the companion backend's ABI v1 exactly.
 
 Model work runs on a non-RT worker with four-slot input/output queues and owned
-NV12 buffers. The PipeWire callback copies/submits and takes completed frames;
-it neither allocates model state nor waits for inference. A pending output
-buffer is returned to PipeWire's free pool. A slow worker drops overloaded
+NV12 buffers. The PipeWire callback only copies and submits frames; it neither
+allocates model state nor waits for inference. The worker signals the main loop
+after each frame, and the finished frame goes out right then, not with the next
+camera frame. A slow worker drops overloaded
 inputs, discards output older than 200 ms and retains original frame timestamps.
 It never combines an old mask with a new image. Ordinary dropped frames preserve time-based tracking; timestamp reversals or gaps
 over one second reset it.

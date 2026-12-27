@@ -407,8 +407,72 @@ static void test_nonfinite_and_bounds(void)
 	cdn_nv12_crop_scale(NULL, dummy_in, dummy_out, &valid_win);
 }
 
+/* Every sample of the scaler against the plain formula, whatever the CPU offers. */
+static uint8_t plain(const uint8_t *in, int w, int h, int ch, int c, int ox, int oy,
+		     double x0, double y0, double ww, double wh)
+{
+	const double pos[2] = { x0 + (ox + 0.5) * (ww / w) - 0.5, y0 + (oy + 0.5) * (wh / h) - 0.5 };
+	const int n[2] = { w, h };
+	int i[2], f[2];
+
+	for (int a = 0; a < 2; a++) {
+		double p = fmin(fmax(pos[a], 0), n[a] - 1);
+		i[a] = (int)p;
+		f[a] = (int)lrint((p - i[a]) * 256);
+		if (f[a] == 256) { i[a]++; f[a] = 0; }
+		if (i[a] >= n[a] - 1) { i[a] = n[a] - 1; f[a] = 0; }
+	}
+	const int r = i[0] + 1 < w ? i[0] + 1 : i[0], b = i[1] + 1 < h ? i[1] + 1 : i[1];
+#define AT(x, y) in[((size_t)(y) * w + (x)) * ch + c]
+	uint32_t left = AT(i[0], i[1]) * (256 - f[1]) + AT(i[0], b) * f[1];
+	uint32_t right = AT(r, i[1]) * (256 - f[1]) + AT(r, b) * f[1];
+#undef AT
+	return (uint8_t)((left * (256 - f[0]) + right * f[0] + 32768) >> 16);
+}
+
+static void test_scaler_matches_formula(void)
+{
+	static const int sizes[][2] = { { 1280, 720 }, { 70, 38 }, { 66, 34 }, { 6, 4 }, { 2, 2 } };
+	uint32_t rnd = 1;
+
+	for (unsigned k = 0; k < sizeof(sizes) / sizeof(*sizes); k++) {
+		const int w = sizes[k][0], h = sizes[k][1];
+		const size_t luma = (size_t)w * h;
+		uint8_t *in = malloc(luma * 3 / 2), *out = malloc(luma * 3 / 2);
+		struct cdn_scaler s;
+		unsigned wrong = 0;
+
+		CHECK(in && out && cdn_scaler_init(&s, w, h) == 0);
+		for (size_t i = 0; i < luma * 3 / 2; i++) {
+			rnd = rnd * 1103515245u + 12345u;
+			in[i] = (rnd >> 16) % 5 ? (uint8_t)(rnd >> 20) : (rnd >> 24) & 1 ? 255 : 0;
+		}
+		for (int t = 0; t < 40; t++) {
+			double z = 1.0 + (t * 37 % 100) / 40.0;
+			struct cdn_window win = { 0, 0, fmax(1, w / z), fmax(1, h / z) };
+			win.x = (w - win.w) * (t % 5) / 4.0; /* both edges included */
+			win.y = (h - win.h) * (t % 3) / 2.0;
+			cdn_nv12_crop_scale(&s, in, out, &win);
+			for (int y = 0; y < h; y += t % 4 + 1)
+				for (int x = 0; x < w; x++)
+					wrong += out[(size_t)y * w + x] !=
+						 plain(in, w, h, 1, 0, x, y, win.x, win.y, win.w, win.h);
+			for (int y = 0; y < h / 2; y += t % 4 + 1)
+				for (int x = 0; x < w; x++)
+					wrong += out[luma + (size_t)y * w + x] !=
+						 plain(in + luma, w / 2, h / 2, 2, x & 1, x / 2, y,
+						       win.x / 2, win.y / 2, win.w / 2, win.h / 2);
+		}
+		CHECK(wrong == 0);
+		cdn_scaler_free(&s);
+		free(in);
+		free(out);
+	}
+}
+
 int main(void)
 {
+	test_scaler_matches_formula();
 	test_identity();
 	test_linear();
 	test_square();

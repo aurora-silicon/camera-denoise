@@ -27,6 +27,8 @@ struct cdn_effects {
 	pthread_t worker;
 	sem_t wake;
 	_Atomic unsigned stop;
+	void (*ready)(void *);
+	void *ready_data;
 };
 static uint64_t now_ns(void)
 {
@@ -119,6 +121,8 @@ static void *work(void *opaque)
 			atomic_store_explicit(&s->output.write, ow + 1, memory_order_release);
 		}
 		atomic_store_explicit(&s->input.read, r + 1, memory_order_release);
+		/* Also when the output queue was full, so the caller empties it. */
+		if (s->ready) s->ready(s->ready_data);
 	}
 	if (state) s->ops->destroy(state);
 	if (frame_state) s->frame_ops->destroy(frame_state);
@@ -188,6 +192,12 @@ void cdn_effects_free(struct cdn_effects *s)
 	for (unsigned i = 0; i < QUEUE; i++) { free(s->input.slots[i].data); free(s->output.slots[i].data); }
 	free(s->tmp);
 	free(s);
+}
+void cdn_effects_on_ready(struct cdn_effects *s, void (*ready)(void *), void *data)
+{
+	if (!s) return;
+	s->ready_data = data;
+	s->ready = ready;
 }
 static int valid_frame(const struct cdn_effects *s, const struct cdn_frame *f)
 {

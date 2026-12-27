@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -20,6 +22,8 @@
 
 #define HW_NBUF 2u
 #define HW_TIMEOUT_MS 200
+/* The M5's apple-scaler powers down after 1000 ms without a job. */
+#define HW_AWAKE_MS 500
 #define HW_MIN_CROP 64u
 #define HW_MAX_RATIO 4u
 #define HW_OUTQ V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
@@ -41,6 +45,13 @@ struct cdn_hw_scaler {
 	bool live_crop_seen;
 	bool failed;
 	uint32_t next;
+	int64_t last_use; /* monotonic_ms() of the last finished job, 0 = none */
+	/* While waking, only the waker thread touches the device. */
+	bool waking;
+	pthread_t waker;
+	_Atomic bool woke;
+	int wake_err;
+	struct v4l2_rect wake_crop;
 };
 
 static int xioctl(int fd, unsigned long req, void *arg)
@@ -275,6 +286,8 @@ void cdn_hw_scaler_close(struct cdn_hw_scaler *hw)
 {
 	if (!hw)
 		return;
+	if (hw->waking)
+		pthread_join(hw->waker, NULL);
 	release_device(hw);
 	free(hw);
 }
@@ -507,12 +520,39 @@ static int dqbuf_mmap(struct cdn_hw_scaler *hw, uint32_t type, uint32_t *idx)
 	}
 }
 
+/* One job. Without @in and @out it only gets the hardware going. */
+static int run_job(struct cdn_hw_scaler *hw, const struct v4l2_rect *crop,
+		   const uint8_t *in, uint8_t *out)
+{
+	uint32_t idx, out_idx = 0, cap_idx = 0;
+	int err = apply_crop(hw, crop);
+
+	if (err)
+		return err == -EINVAL ? -ERANGE : err;
+	idx = hw->next++ % HW_NBUF;
+	if (in)
+		pack_nv12(hw->out_buf[idx], hw->out_bpl, hw->w, hw->h, in);
+	err = qbuf_mmap(hw, HW_CAPQ, idx, 0);
+	if (!err)
+		err = qbuf_mmap(hw, HW_OUTQ, idx, hw->out_size);
+	if (!err)
+		err = dqbuf_mmap(hw, HW_CAPQ, &cap_idx);
+	if (!err)
+		err = dqbuf_mmap(hw, HW_OUTQ, &out_idx);
+	if (err)
+		return err == -ERANGE ? -EIO : err;
+	if (out)
+		unpack_nv12(out, hw->w, hw->h, hw->cap_buf[cap_idx], hw->cap_bpl);
+	hw->last_use = monotonic_ms();
+	return 0;
+}
+
 int cdn_hw_scaler_crop_scale(struct cdn_hw_scaler *hw, const uint8_t *in,
 			     uint8_t *out, const struct cdn_window *win)
 {
 	struct v4l2_rect crop;
 
-	if (!cdn_hw_scaler_active(hw) || !in || !out || !win)
+	if (!cdn_hw_scaler_active(hw) || hw->waking || !in || !out || !win)
 		return -ENODEV;
 	if (!compute_crop_rect(hw->w, hw->h, win, &crop))
 		return -ERANGE;
@@ -521,33 +561,50 @@ int cdn_hw_scaler_crop_scale(struct cdn_hw_scaler *hw, const uint8_t *in,
 		memcpy(out, in, (size_t)hw->w * hw->h * 3 / 2);
 		return 0;
 	}
-	int err = apply_crop(hw, &crop);
-	if (err) {
-		if (err == -EINVAL || err == -ERANGE)
-			return -ERANGE;
+	int err = run_job(hw, &crop, in, out);
+	if (err && err != -ERANGE) {
 		hw->failed = true;
 		release_device(hw);
-		return err;
 	}
-	uint32_t idx = hw->next % HW_NBUF;
-	uint32_t out_idx = 0, cap_idx = 0;
+	return err;
+}
 
-	hw->next++;
-	pack_nv12(hw->out_buf[idx], hw->out_bpl, hw->w, hw->h, in);
-	err = qbuf_mmap(hw, HW_CAPQ, idx, 0);
-	if (!err)
-		err = qbuf_mmap(hw, HW_OUTQ, idx, hw->out_size);
-	if (!err)
-		err = dqbuf_mmap(hw, HW_CAPQ, &cap_idx);
-	if (!err)
-		err = dqbuf_mmap(hw, HW_OUTQ, &out_idx);
-	if (err) {
-		hw->failed = true;
-		release_device(hw);
-		return err;
+static void *wake(void *data)
+{
+	struct cdn_hw_scaler *hw = data;
+
+	hw->wake_err = run_job(hw, &hw->wake_crop, NULL, NULL);
+	atomic_store_explicit(&hw->woke, true, memory_order_release);
+	return NULL;
+}
+
+bool cdn_hw_scaler_ready(struct cdn_hw_scaler *hw, const struct cdn_window *win)
+{
+	if (!hw)
+		return false;
+	if (hw->waking) {
+		if (!atomic_load_explicit(&hw->woke, memory_order_acquire))
+			return false;
+		pthread_join(hw->waker, NULL);
+		hw->waking = false;
+		if (hw->wake_err && hw->wake_err != -ERANGE) {
+			hw->failed = true;
+			release_device(hw);
+		}
+		/* A refused crop is for the caller: no thread for every frame. */
+		hw->last_use = monotonic_ms();
 	}
-	unpack_nv12(out, hw->w, hw->h, hw->cap_buf[cap_idx], hw->cap_bpl);
-	return 0;
+	if (!cdn_hw_scaler_active(hw) || !win ||
+	    !compute_crop_rect(hw->w, hw->h, win, &hw->wake_crop))
+		return false;
+	if (hw->last_use && monotonic_ms() - hw->last_use < HW_AWAKE_MS)
+		return true;
+	atomic_store_explicit(&hw->woke, false, memory_order_relaxed);
+	/* Without a thread the caller waits for the hardware itself. */
+	if (pthread_create(&hw->waker, NULL, wake, hw))
+		return true;
+	hw->waking = true;
+	return false;
 }
 
 #else
@@ -580,6 +637,13 @@ int cdn_hw_scaler_crop_scale(struct cdn_hw_scaler *hw, const uint8_t *in,
 bool cdn_hw_scaler_active(const struct cdn_hw_scaler *hw)
 {
 	(void)hw;
+	return false;
+}
+
+bool cdn_hw_scaler_ready(struct cdn_hw_scaler *hw, const struct cdn_window *win)
+{
+	(void)hw;
+	(void)win;
 	return false;
 }
 

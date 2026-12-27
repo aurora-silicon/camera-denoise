@@ -9,6 +9,10 @@ struct cdn_effects;
  * loads the optional model plugin. Injectable ops are for deterministic tests. */
 struct cdn_effects *cdn_effects_new(const struct ce_config *, const struct ce_ops *);
 void cdn_effects_free(struct cdn_effects *);
+/* Have the worker call ready(data) each time it is done with a submitted frame,
+ * so the caller can take the result at once instead of with the next frame.
+ * Set it before the first submit. It runs on the worker thread. */
+void cdn_effects_on_ready(struct cdn_effects *, void (*ready)(void *), void *data);
 int cdn_effects_submit(struct cdn_effects *, const struct cdn_frame *, uint64_t pts, uint64_t seq);
 /* Take the newest complete frame, retaining its original presentation time.
  * 0 means pending/late: caller drops this output, never uses a stale mask. */

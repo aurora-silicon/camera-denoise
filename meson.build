@@ -150,13 +150,13 @@ test('effects-chain', executable('test_effects_chain', 'tests/test_effects_chain
 # always tested; the effects plugin with the YuNet face detector needs OpenCV.
 framing_core = static_library('cdn-framing',
   'src/framing/framing.c', 'src/framing/hw_scaler.c',
-  dependencies : m, pic : true, gnu_symbol_visibility : 'hidden')
+  dependencies : [m, threads], pic : true, gnu_symbol_visibility : 'hidden')
 framing_core_dep = declare_dependency(link_with : framing_core, dependencies : m)
 test('framing', executable('test_framing', 'tests/test_framing.c',
   dependencies : framing_core_dep))
 if host_machine.system() == 'linux' and cc.has_header('linux/videodev2.h')
   test('framing-hw-scaler', executable('test_hw_scaler', 'tests/test_hw_scaler.c',
-    dependencies : m))
+    dependencies : [m, threads]))
 endif
 sha256sum = find_program('sha256sum', required : false)
 if sha256sum.found()

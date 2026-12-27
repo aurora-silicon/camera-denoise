@@ -93,6 +93,8 @@ struct cdn_scaler {
 	int32_t *xi;    /* per output column: left source index */
 	uint16_t *xf;   /* per output column: weight of the right sample, /256 */
 	uint16_t *row;  /* vertically blended source row */
+	uint8_t *at;    /* the taps again, as the vector code reads them */
+	uint16_t *weight;
 	struct cdn_hw_scaler *hw;
 	struct cdn_window last_req;
 	struct cdn_window cur_win;
