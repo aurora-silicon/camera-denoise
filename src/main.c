@@ -105,6 +105,7 @@ struct cam {
 	const struct cdn_backend_ops *ops;
 	void *bstate;
 	struct cdn_effects *effects;
+	struct spa_source *effects_ready; /* a frame came out of the effects worker */
 	struct ce_config effect_cfg;
 	/* the low-light stage on top of the temporal one, if a plugin runs */
 	const struct cdn_backend_ops *ml_ops;
@@ -252,6 +253,16 @@ static int framing_supported(const struct app *a)
 	return a->cfg.framing.supported && cdn_effects_framing_available();
 }
 
+static void on_effects_ready(void *data, uint64_t count);
+
+/* Runs on the effects worker; on_effects_ready() then runs on the main loop. */
+static void signal_effects_ready(void *data)
+{
+	struct cam *c = data;
+
+	pw_loop_signal_event(pw_main_loop_get_loop(c->app->loop), c->effects_ready);
+}
+
 /* Model work runs on its own bounded worker. These controls belong to this
  * output instance only, never to a device or another application's stream. */
 static void setup_effects(struct cam *c)
@@ -278,8 +289,13 @@ static void setup_effects(struct cam *c)
 	c->effect_cfg.zoom_default = board->default_zoom;
 	c->effect_cfg.matrix = c->fmt.color_matrix == SPA_VIDEO_COLOR_MATRIX_BT709 ? 709 : 601;
 	c->effect_cfg.full_range = c->fmt.color_range == SPA_VIDEO_COLOR_RANGE_0_255;
-	c->effects = cdn_effects_new(&c->effect_cfg, NULL);
+	if (!c->effects_ready)
+		c->effects_ready = pw_loop_add_event(pw_main_loop_get_loop(c->app->loop),
+						     on_effects_ready, c);
+	if (c->effects_ready)
+		c->effects = cdn_effects_new(&c->effect_cfg, NULL);
 	if (!c->effects) fprintf(stderr, "camera-effects: plugin unavailable; frames pass through\n");
+	cdn_effects_on_ready(c->effects, signal_effects_ready, c);
 }
 
 static void effect_capabilities(struct cam *c, struct pw_properties *props)
@@ -497,16 +513,19 @@ static void on_in_process(void *data)
 			c->ops->reset(c->bstate);
 	}
 
-	uint64_t result_pts = ih && ih->pts > 0 ? (uint64_t)ih->pts : 0;
-	uint64_t result_seq = ih ? ih->seq : c->frames;
-	bool ready = true;
 	if (c->effects) {
-		cdn_effects_submit(c->effects, &fo, result_pts, result_seq);
-		ready = cdn_effects_take(c->effects, &fo, &result_pts, &result_seq);
+		/* The buffer only held the effects' input: on_effects_ready() sends
+		 * the result as soon as the worker is done with it. */
+		cdn_effects_submit(c->effects, &fo, ih && ih->pts > 0 ? (uint64_t)ih->pts : 0,
+				   ih ? ih->seq : c->frames);
+		pw_stream_queue_buffer(c->in, ib);
+		pw_stream_return_buffer(c->out, ob);
+		log_stats(c, strength, gain, noise);
+		return;
 	}
 	od->chunk->offset = 0;
 	od->chunk->stride = c->out_stride;
-	od->chunk->size = ready ? c->out_size : 0;
+	od->chunk->size = c->out_size;
 	od->chunk->flags = 0;
 	oh = spa_buffer_find_meta_data(ob->buffer, SPA_META_Header, sizeof(*oh));
 	if (oh) {
@@ -514,30 +533,53 @@ static void on_in_process(void *data)
 			*oh = *ih;
 		else
 			oh->pts = -1;
-		if (c->effects) {
-			oh->pts = result_pts ? (int64_t)result_pts : -1;
-			oh->seq = result_seq;
-			oh->flags = 0;
-			oh->offset = 0;
-			oh->dts_offset = 0;
-		}
 	}
 	pw_stream_queue_buffer(c->in, ib);
-	if (ready) {
-		pw_stream_queue_buffer(c->out, ob);
-		pw_stream_trigger_process(c->out);
-	} else {
-		/* No complete model result yet: recycle this buffer without putting
-		 * an empty frame into the driver's queue. Otherwise a model stall
-		 * can consume every output buffer and prevent future take() calls. */
-		pw_stream_return_buffer(c->out, ob);
-	}
+	pw_stream_queue_buffer(c->out, ob);
+	pw_stream_trigger_process(c->out);
 	log_stats(c, strength, gain, noise);
 	return;
 
 drop_frame:
 	pw_stream_queue_buffer(c->in, ib);
 	pw_stream_return_buffer(c->out, ob);
+}
+
+/*
+ * The effects worker is done with a frame. Send it now: with the next camera
+ * frame it would go out a frame late, and clients that keep to the timestamps
+ * drop frames that late.
+ */
+static void on_effects_ready(void *data, uint64_t count)
+{
+	struct cam *c = data;
+	struct pw_buffer *ob;
+	struct spa_data *od;
+	struct spa_meta_header *oh;
+	struct cdn_frame fo;
+	uint64_t pts, seq;
+
+	(void)count;
+	if (!c->effects || !c->have_fmt || !c->out_streaming)
+		return;
+	ob = pw_stream_dequeue_buffer(c->out);
+	if (!ob)
+		return; /* the client is behind: a later result replaces this one */
+	od = &ob->buffer->datas[0];
+	if (!cdn_output_frame(od, c->fmt.size.width, c->fmt.size.height, c->out_stride, &fo) ||
+	    !cdn_effects_take(c->effects, &fo, &pts, &seq)) {
+		pw_stream_return_buffer(c->out, ob);
+		return;
+	}
+	od->chunk->offset = 0;
+	od->chunk->stride = c->out_stride;
+	od->chunk->size = c->out_size;
+	od->chunk->flags = 0;
+	oh = spa_buffer_find_meta_data(ob->buffer, SPA_META_Header, sizeof(*oh));
+	if (oh)
+		*oh = (struct spa_meta_header){ .pts = pts ? (int64_t)pts : -1, .seq = seq };
+	pw_stream_queue_buffer(c->out, ob);
+	pw_stream_trigger_process(c->out);
 }
 
 static int cam_start_input(struct cam *c);
@@ -1025,6 +1067,8 @@ static void cam_destroy(struct cam *c)
 	if (c->retry)
 		pw_loop_destroy_source(pw_main_loop_get_loop(c->app->loop), c->retry);
 	cam_stop_input(c);
+	if (c->effects_ready) /* cam_stop_input() has joined the worker */
+		pw_loop_destroy_source(pw_main_loop_get_loop(c->app->loop), c->effects_ready);
 	if (c->out) {
 		spa_hook_remove(&c->out_listener);
 		pw_stream_destroy(c->out);

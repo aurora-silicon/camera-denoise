@@ -148,9 +148,10 @@ only after a stream explicitly requests an effect. `src/camera_effects.h` mirror
 the companion backend's ABI v1 exactly.
 
 Model work runs on a non-RT worker with four-slot input/output queues and owned
-NV12 buffers. The PipeWire callback copies/submits and takes completed frames;
-it neither allocates model state nor waits for inference. A pending output
-buffer is returned to PipeWire's free pool. A slow worker drops overloaded
+NV12 buffers. The PipeWire callback only copies and submits frames; it neither
+allocates model state nor waits for inference. The worker signals the main loop
+after each frame, and the finished frame goes out right then, not with the next
+camera frame. A slow worker drops overloaded
 inputs, discards output older than 200 ms and retains original frame timestamps.
 It never combines an old mask with a new image. Ordinary dropped frames preserve time-based tracking; timestamp reversals or gaps
 over one second reset it.
