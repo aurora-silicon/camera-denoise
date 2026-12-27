@@ -417,6 +417,94 @@ static void test_desk_dead_zones(void)
 	CHECK(moved == 0);
 }
 
+/* Upper-edge dead-zone protection, oversized-face dead-zone stability, low-zoom
+ * horizontal pan tracking, and close/manual edge cases at desk distance. */
+static void test_desk_edge_cases(void)
+{
+	struct run r;
+
+	/* Multi-face with default params: a small higher face rising inside the
+	 * pan dead zone must not have its forehead clipped. */
+	struct cdn_face two[2] = {
+		{ 0.30f, 0.12f, 0.04f, 0.06f, 0.95f },
+		{ 0.50f, 0.36f, 0.16f, 0.38f, 0.95f },
+	};
+	run_init(&r, 0);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, two, 2, i);
+	two[0].y -= 0.05f;
+	two[1].y -= 0.05f;
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, two, 2, i);
+	CHECK(r.w.y <= two[0].y * 1080 + 0.5);
+	CHECK(r.w.y + r.w.h >= (two[1].y + two[1].h) * 1080 - 0.5);
+
+	/* Custom tight headroom: rising inside the pan dead zone must not clip
+	 * the forehead either. */
+	struct cdn_framing_params p;
+	cdn_framing_params_default(&p);
+	p.hs_above = 0.05f;
+	struct cdn_face face = near_face(0.40, 0.30, 0.45);
+	cdn_framer_init(&r.f, &p, 1920, 1080, 1.0f, 3.0f, 1.5f, 0);
+	r.pts = 1000000000ull;
+	cdn_framer_step(&r.f, r.pts, &r.w);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, &face, 1, i);
+	face.y -= 0.04f;
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, &face, 1, i);
+	CHECK(r.w.y <= face.y * 1080 + 0.5);
+	CHECK(r.w.y + r.w.h >= (face.y + face.h) * 1080 - 0.5);
+
+	/* When the face union is taller than the crop (fy1 - fy0 > 1 / zg), the
+	 * edge clamps must stay off so noise inside the dead zone does not drift. */
+	const struct cdn_face tall = near_face(0.35, 0.15, 0.72);
+	cdn_framer_init(&r.f, NULL, 1920, 1080, 1.5f, 3.0f, 1.5f, 0);
+	r.pts = 1000000000ull;
+	cdn_framer_step(&r.f, r.pts, &r.w);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, &tall, 1, i);
+	const struct cdn_window settled = r.w;
+	double moved = 0;
+	srand(7);
+	for (unsigned i = 0; i < 300; i++) {
+		struct cdn_face n = tall;
+		n.x += ((rand() % 2001) - 1000) * 1e-5f;
+		n.y += ((rand() % 2001) - 1000) * 1e-5f;
+		run_frame(&r, &n, 1, i);
+		moved = fmax(moved, fabs(r.w.x - settled.x) + fabs(r.w.y - settled.y) + fabs(r.w.w - settled.w));
+	}
+	CHECK(moved == 0);
+
+	/* Low automatic zoom at the close end of desk distance (h = 0.49,
+	 * z ~ 1.16x): horizontal pan must still use the full pan room instead
+	 * of getting trapped at centre by pre-clamping against the dead zone. */
+	struct cdn_face near = near_face(0.10, 0.30, 0.49);
+	run_init(&r, 0);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, &near, 1, i);
+	const double left = r.w.x, width = r.w.w;
+	CHECK(left < 1.0 && width < 1920.0 - 200.0);
+	near.x = 0.70f;
+	double prev = left;
+	for (unsigned i = 0; i < 180; i++) {
+		run_frame(&r, &near, 1, i);
+		CHECK(r.w.x >= prev - 1e-6);
+		prev = r.w.x;
+	}
+	CHECK(fabs((r.w.x - left) - (1920.0 - width)) < 1.0 && fabs(r.w.w - width) < 1e-6);
+
+	/* Very close face opens up to full frame; manual zoom stays fixed. */
+	const struct cdn_face close = near_face(0.35, 0.20, 0.60);
+	run_init(&r, 0);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, &close, 1, i);
+	CHECK(r.w.w == 1920 && r.w.h == 1080);
+
+	const struct cdn_face desk = near_face(0.40, 0.30, 0.44);
+	run_init(&r, 1.0f);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, &desk, 1, i);
+	CHECK(r.w.w == 1920 && r.w.h == 1080);
+
+	run_init(&r, 2.0f);
+	for (unsigned i = 0; i < 180; i++) run_frame(&r, &desk, 1, i);
+	CHECK(fabs(r.w.w - 960) < 1e-6 && fabs(r.w.h - 540) < 1e-6);
+	CHECK(r.w.y <= desk.y * 1080 + 0.5 && r.w.y + r.w.h >= (desk.y + desk.h) * 1080 - 0.5);
+}
+
 static void test_nonfinite_and_bounds(void)
 {
 	struct cdn_scaler s;
@@ -568,6 +656,7 @@ int main(void)
 	test_tight_zoom_headroom();
 	test_desk_distance();
 	test_desk_dead_zones();
+	test_desk_edge_cases();
 	test_nonfinite_and_bounds();
 	if (failures) fprintf(stderr, "%d failures\n", failures);
 	return failures != 0;

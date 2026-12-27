@@ -175,15 +175,16 @@ void cdn_framer_faces(struct cdn_framer *f, const struct cdn_face *faces, unsign
 	double half = 0.5 / zg;
 	double ty_cap = fmax(y0 + half, fmin(fy1 - half, (fy0 + fy1) / 2));
 	ty = fmin(ty, ty_cap);
-	tx = clamp_centre(tx, zg);
-	ty = clamp_centre(ty, zg);
 	if (fabs(tx - f->cx.goal) > p->deadzone_pan / zg)
 		f->cx.goal = tx;
 	if (fabs(ty - f->cy.goal) > p->deadzone_pan / zg)
 		f->cy.goal = ty;
-	/* With no body below the face the dead zone could cut the chin off. */
-	if (automatic)
+	/* When the face union fits in the crop, keep the pan dead zone from
+	 * clipping either the chin or the forehead. */
+	if (automatic && fy1 - fy0 <= 2 * half) {
 		f->cy.goal = fmax(f->cy.goal, fmin(ty, fy1 - half));
+		f->cy.goal = fmin(f->cy.goal, fmax(ty, fy0 + half));
+	}
 	f->cx.goal = clamp_centre(f->cx.goal, zg);
 	f->cy.goal = clamp_centre(f->cy.goal, zg);
 }
