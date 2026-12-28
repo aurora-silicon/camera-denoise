@@ -110,6 +110,7 @@ struct cam {
 	/* the low-light stage on top of the temporal one, if a plugin runs */
 	const struct cdn_backend_ops *ml_ops;
 	void *ml_state;
+	bool ml_blocked;
 	uint8_t *stage;
 	size_t stage_size;
 	struct cdn_trigger trig;
@@ -126,7 +127,7 @@ struct cam {
 	size_t copy_size;
 
 	/* stats */
-	uint64_t frames, denoised, boosted;
+	uint64_t frames, denoised, boosted, boost_errors, boost_bypassed;
 	double busy_ms, copy_ms;
 	uint64_t last_pts;
 	float fps_meas;
@@ -234,10 +235,11 @@ static void log_stats(struct cam *c, float strength, uint32_t gain, float noise)
 	fprintf(stderr,
 		"camera-denoise: %s: %llu frames, %llu denoised, %llu low-light, %.2f ms per "
 		"denoised frame (%.2f ms of it copying), gain %u, noise %.2f, fps %.1f, "
-		"low-light strength %.2f\n",
+		"low-light strength %.2f, %llu low-light errors, %llu bypassed\n",
 		c->src_nick, (unsigned long long)c->frames, (unsigned long long)c->denoised,
 		(unsigned long long)c->boosted, c->denoised ? c->busy_ms / c->denoised : 0.0,
-		c->denoised ? c->copy_ms / c->denoised : 0.0, gain, noise, c->fps_meas, strength);
+		c->denoised ? c->copy_ms / c->denoised : 0.0, gain, noise, c->fps_meas, strength,
+		(unsigned long long)c->boost_errors, (unsigned long long)c->boost_bypassed);
 }
 
 static double mono_ms(void)
@@ -459,7 +461,8 @@ static void on_in_process(void *data)
 
 	if ((temporal || strength > 0) && c->bstate) {
 		struct cdn_frame_info info = { gain, exposure, ih ? (uint64_t)ih->pts : 0 };
-		bool boost = temporal && c->ml_state && strength > 0;
+		bool requested = temporal && c->ml_state && strength > 0;
+		bool boost = requested && !c->ml_blocked;
 		double t0 = mono_ms();
 		size_t need = (size_t)w * h * 3 / 2;
 
@@ -495,15 +498,30 @@ static void on_in_process(void *data)
 			int rc = temporal_process(c, &fi, &sf, &info, 1.0f, dma_in);
 			if (rc == -EAGAIN) goto drop_frame;
 			if (rc) cdn_frame_copy(&fi, &sf);
-			if (c->ml_ops->process(c->ml_state, &sf, &fo, &info, strength))
+			int ml_rc = c->ml_ops->process(c->ml_state, &sf, &fo, &info, strength);
+			if (ml_rc) {
 				cdn_frame_copy(&sf, &fo);
-			c->boosted++;
+				c->boost_errors++;
+				/* Keep the existing state alive until normal teardown. */
+				const char *name = c->ml_ops->name ? c->ml_ops->name : "unknown";
+				if (!strcmp(name, "ane") &&
+				    (ml_rc == -ETIMEDOUT || ml_rc == -EIO || ml_rc == -ENODEV))
+					c->ml_blocked = true;
+				if (c->ml_blocked || c->boost_errors == 1)
+					fprintf(stderr, "camera-denoise: low-light %s failed (%d), "
+						"using previous stage%s\n", name, ml_rc,
+						c->ml_blocked ? " until backend setup" : "");
+			} else {
+				c->boosted++;
+			}
 		} else {
 			int rc = temporal_process(c, &fi, &fo, &info, temporal ? 1.0f : strength, dma_in);
 			if (rc == -EAGAIN) goto drop_frame;
 			if (rc) cdn_frame_copy(&fi, &fo);
+			if (requested)
+				c->boost_bypassed++;
 		}
-		if (!boost && c->ml_state && c->ml_ops->reset)
+		if (!boost && !c->ml_blocked && c->ml_state && c->ml_ops->reset)
 			c->ml_ops->reset(c->ml_state);
 		c->busy_ms += mono_ms() - t0;
 		c->denoised++;
@@ -743,7 +761,7 @@ static void cam_stop_input(struct cam *c)
 	cdn_noise_tracker_reset(&c->noise);
 	if (c->bstate && c->ops->reset)
 		c->ops->reset(c->bstate);
-	if (c->ml_state && c->ml_ops->reset)
+	if (!c->ml_blocked && c->ml_state && c->ml_ops->reset)
 		c->ml_ops->reset(c->ml_state);
 }
 
@@ -762,6 +780,7 @@ static void setup_backend(struct cam *c)
 		c->ml_ops->destroy(c->ml_state);
 	c->ml_state = NULL;
 	c->ml_ops = NULL;
+	c->ml_blocked = false;
 
 	if (cfg->temporal) {
 		/* The configured temporal backend, else the CPU; auto keeps the
