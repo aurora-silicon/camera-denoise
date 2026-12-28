@@ -87,6 +87,7 @@ struct cam {
 	 */
 	struct spa_source *retry;
 	int retry_ms;
+	bool retry_armed;
 	/*
 	 * The exposure priority the camera had before the filter changed it.
 	 * V4L2 controls outlive the open file, so it goes back once the camera
@@ -606,14 +607,27 @@ static void cam_stop_input(struct cam *c);
 #define RETRY_FIRST_MS 250
 #define RETRY_MAX_MS 2000
 
+static void schedule_retry(struct cam *c);
+
+static void start_input_or_retry(struct cam *c)
+{
+	/* Creation and connect can fail before any input error event. */
+	if (cam_start_input(c) < 0)
+		schedule_retry(c);
+}
+
 static void on_retry(void *data, uint64_t expirations)
 {
 	struct cam *c = data;
 
 	(void)expirations;
+	if (!c->retry_armed)
+		return;
+	c->retry_armed = false;
+	if (!c->out_streaming || !c->have_fmt)
+		return;
 	cam_stop_input(c);
-	if (c->out_streaming && cam_start_input(c) < 0)
-		fprintf(stderr, "camera-denoise: %s: cannot restart the input\n", c->src_nick);
+	start_input_or_retry(c);
 }
 
 static void schedule_retry(struct cam *c)
@@ -621,20 +635,34 @@ static void schedule_retry(struct cam *c)
 	struct pw_loop *l = pw_main_loop_get_loop(c->app->loop);
 	struct timespec ts;
 
+	/* A synchronous return and a state event can describe the same failure. */
+	if (c->retry_armed || !c->out_streaming || !c->have_fmt)
+		return;
 	if (!c->retry)
 		c->retry = pw_loop_add_timer(l, on_retry, c);
-	if (!c->retry)
+	if (!c->retry) {
+		fprintf(stderr, "camera-denoise: %s: cannot create retry timer\n", c->src_nick);
 		return;
+	}
+	if (!c->retry_ms)
+		fprintf(stderr, "camera-denoise: %s: camera unavailable, retrying while "
+			"a client waits\n", c->src_nick);
 	c->retry_ms = c->retry_ms ? c->retry_ms * 2 : RETRY_FIRST_MS;
 	if (c->retry_ms > RETRY_MAX_MS)
 		c->retry_ms = RETRY_MAX_MS;
 	ts.tv_sec = c->retry_ms / 1000;
 	ts.tv_nsec = (long)(c->retry_ms % 1000) * 1000000L;
-	pw_loop_update_timer(l, c->retry, &ts, NULL, false);
+	if (pw_loop_update_timer(l, c->retry, &ts, NULL, false) < 0) {
+		fprintf(stderr, "camera-denoise: %s: cannot arm retry timer\n", c->src_nick);
+		c->retry_ms = 0;
+		return;
+	}
+	c->retry_armed = true;
 }
 
 static void cancel_retry(struct cam *c)
 {
+	c->retry_armed = false;
 	if (c->retry)
 		pw_loop_update_timer(pw_main_loop_get_loop(c->app->loop), c->retry,
 				     NULL, NULL, false);
@@ -651,14 +679,11 @@ static void on_in_state(void *data, enum pw_stream_state old, enum pw_stream_sta
 			pw_stream_state_as_string(state), error ? ": " : "", error ? error : "");
 	if (state == PW_STREAM_STATE_ERROR && c->out_streaming) {
 		/* the stream can't be destroyed from its own callback: use the timer */
-		if (!c->retry_ms)
-			fprintf(stderr, "camera-denoise: %s: camera unavailable, retrying while "
-				"a client waits\n", c->src_nick);
 		schedule_retry(c);
 	} else if (state == PW_STREAM_STATE_STREAMING) {
 		if (c->retry_ms) {
 			fprintf(stderr, "camera-denoise: %s: camera available again\n", c->src_nick);
-			c->retry_ms = 0;
+			cancel_retry(c);
 		}
 		refresh_cam_sensor(c);
 	}
@@ -846,6 +871,7 @@ static void on_out_param_changed(void *data, uint32_t id, const struct spa_pod *
 		return;
 	if (!param) {
 		c->have_fmt = false;
+		cancel_retry(c);
 		cam_stop_input(c);
 		return;
 	}
@@ -882,9 +908,10 @@ static void on_out_param_changed(void *data, uint32_t id, const struct spa_pod *
 
 	if (changed) {
 		setup_backend(c);
+		cancel_retry(c);
 		cam_stop_input(c);
 		if (c->out_streaming)
-			cam_start_input(c);
+			start_input_or_retry(c);
 	}
 }
 
@@ -899,7 +926,7 @@ static void on_out_state(void *data, enum pw_stream_state old, enum pw_stream_st
 	c->out_streaming = state == PW_STREAM_STATE_STREAMING;
 	if (c->out_streaming) {
 		cdn_trigger_init(&c->trig, &c->app->cfg.trig, c->app->cfg.mode);
-		cam_start_input(c);
+		start_input_or_retry(c);
 	} else if (old == PW_STREAM_STATE_STREAMING) {
 		/* no client: release the camera */
 		cancel_retry(c);
