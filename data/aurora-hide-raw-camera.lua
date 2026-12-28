@@ -172,10 +172,18 @@ if PermissionManager ~= nil and SimpleEventHook ~= nil then
 
   -- Leave PW_ID_ANY untouched when Perm.INVALID is available because the portal
   -- restricts default permissions on the remotes it hands to apps (mirroring
-  -- WirePlumber's find-portal-access.lua). Older WirePlumber releases with
-  -- PermissionManager (0.5.14-0.5.15) do not define Perm.INVALID (nil), where
-  -- passing nil raises a Lua runtime error; fall back to Perm.ALL there.
+  -- WirePlumber's find-portal-access.lua). WirePlumber releases with
+  -- PermissionManager before 0.5.20 (0.5.14-0.5.19) do not define
+  -- Perm.INVALID (nil), where passing nil raises a Lua runtime error; fall
+  -- back to Perm.ALL there.
   local portal_passthrough = Perm.INVALID or Perm.ALL
+  -- With that fallback the permission manager sends PW_ID_ANY = all ahead of
+  -- the per-object entries, and PipeWire applies them in order: the client
+  -- is told about a hidden raw node and, in the same batch, that it is gone.
+  -- libwebrtc (Firefox, Electron) crashes on that pair. PipeWire skips the
+  -- globals that already have their own entry when it applies the default,
+  -- so the portal hook below denies the hidden raw nodes first.
+  local deny_raw_before_attach = Perm.INVALID == nil
   portal_pm = PermissionManager ()
   portal_pm:set_default_permissions (portal_passthrough)
 
@@ -265,6 +273,19 @@ if PermissionManager ~= nil and SimpleEventHook ~= nil then
       if client:get_property ("pipewire.access.portal.is_portal") == "yes" or
           is_exempt_client (p) then
         return
+      end
+      -- apply-access prefers default permissions set by a config rule and
+      -- then never attaches portal_pm, so nothing would lift the denial.
+      if deny_raw_before_attach and
+          event:get_data ("default-permissions") == nil then
+        -- Same conditions as the raw-node branch of the portal_pm match
+        local media_roles = client:get_property ("pipewire.access.portal.media_roles")
+        if client:get_property ("pipewire.access.portal.app_id") ~= nil and
+            media_roles ~= nil and has_camera_role (media_roles) then
+          for _, raw_id in pairs (hidden_ids) do
+            client:update_permissions { [raw_id] = "-" }
+          end
+        end
       end
       log:info (client, string.format (
           "Using aurora portal camera PM for client '%s'",
