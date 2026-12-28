@@ -33,6 +33,12 @@ struct cdn_trigger {
 	float strength;
 };
 
+/* PipeWire uses 0/1 for variable-rate video. Use the measured cadence then. */
+static inline float cdn_trigger_fps(uint32_t num, uint32_t denom, float measured)
+{
+	return num && denom ? (float)num / (float)denom : measured;
+}
+
 void cdn_trigger_init(struct cdn_trigger *t, const struct cdn_trigger_cfg *cfg,
 		      enum cdn_mode mode);
 

@@ -37,6 +37,16 @@ int main(void)
 	/* above the frame rate threshold: off */
 	CHECK(cdn_trigger_step(&t, 4000, -1, 60) == 0);
 	CHECK(cdn_trigger_step(&t, 4000, -1, 30) == 1);
+	/* Variable-rate input with a measured cadence, then fixed-rate controls. */
+	cdn_trigger_init(&t, &cfg, CDN_MODE_AUTO);
+	CHECK(cdn_trigger_step(&t, 4000, -1, cdn_trigger_fps(0, 1, 60)) == 0);
+	CHECK(cdn_trigger_step(&t, 4000, -1, cdn_trigger_fps(0, 1, 30)) == 1);
+	CHECK(cdn_trigger_fps(0, 1, 0) == 0);
+	CHECK(cdn_trigger_fps(0, 0, 60) == 60);
+	CHECK(cdn_trigger_fps(30, 0, 60) == 60);
+	CHECK(cdn_trigger_fps(30, 1, 60) == 30);
+	CHECK(cdn_trigger_fps(60, 1, 30) == 60);
+	CHECK(fabsf(cdn_trigger_fps(30000, 1001, 60) - 29.97003f) < 1e-4f);
 	/* no gain: fall back to noise */
 	cdn_trigger_init(&t, &cfg, CDN_MODE_AUTO);
 	CHECK(cdn_trigger_step(&t, 0, 2.5f, 30) == 0);
