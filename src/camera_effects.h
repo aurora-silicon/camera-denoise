@@ -24,4 +24,15 @@ struct ce_ops {
     void (*destroy)(void *);
 };
 const struct ce_ops *camera_effects_entry(void);
+/* Optional second entry of a framing plugin: new controls for a running
+ * instance, on the same worker. Without it every change makes a new one. */
+#define CE_VIEW_ENTRY "camera_effects_view_entry"
+struct ce_view_ops {
+    uint32_t abi;
+    /* Take over framing and zoom; the picture glides to the new view. */
+    int (*set)(void *, const struct ce_config *);
+    /* 1 once the whole picture shows and nothing moves any more. */
+    int (*whole)(void *);
+};
+const struct ce_view_ops *camera_effects_view_entry(void);
 #endif

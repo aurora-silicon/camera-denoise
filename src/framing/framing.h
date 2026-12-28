@@ -45,6 +45,9 @@ struct cdn_framing_params {
 	float zoom_omega;
 	float pan_speed;           /* max pan speed, frame widths/heights per s */
 	float zoom_speed;          /* max zoom speed, natural log per s */
+	float glide_time;          /* seconds after a change of the controls with */
+	float glide_omega;         /* these quicker values, for zoom and pan */
+	float glide_speed;
 	float max_step;            /* longest time step integrated at once (s) */
 };
 
@@ -66,12 +69,19 @@ struct cdn_framer {
 	uint64_t last_pts, last_face;
 	uint32_t hits;
 	int started, have_faces;
+	int fixed;                    /* no framing: zoom_manual on the middle, or whole */
+	double glide;                 /* seconds left on the way to a view the controls asked for */
 };
 
 /* zoom_manual 0 = automatic. Zoom limits are clamped to >= 1. */
 void cdn_framer_init(struct cdn_framer *, const struct cdn_framing_params *,
 		     uint32_t width, uint32_t height, float zoom_min, float zoom_max,
 		     float zoom_default, float zoom_manual);
+/* New controls: glide to the view they ask for. Without framing that is the
+ * fixed zoom on the middle of the picture, or the whole picture. */
+void cdn_framer_set(struct cdn_framer *, int framing, float zoom_manual);
+/* 1 when the whole picture shows and stays, without framing. */
+int cdn_framer_whole(const struct cdn_framer *);
 /* Back to the default view at once (stream restart, timestamp jump). */
 void cdn_framer_reset(struct cdn_framer *);
 /* Feed one detection result (n may be 0) taken at pts. */

@@ -269,7 +269,7 @@ static void signal_effects_ready(void *data)
 
 /* Model work runs on its own bounded worker. These controls belong to this
  * output instance only, never to a device or another application's stream. */
-static void setup_effects(struct cam *c)
+static void start_effects(struct cam *c, bool glide)
 {
 	cdn_effects_free(c->effects);
 	c->effects = NULL;
@@ -296,10 +296,27 @@ static void setup_effects(struct cam *c)
 	if (!c->effects_ready)
 		c->effects_ready = pw_loop_add_event(pw_main_loop_get_loop(c->app->loop),
 						     on_effects_ready, c);
-	if (c->effects_ready)
+	if (c->effects_ready && glide)
+		c->effects = cdn_effects_new_glide(&c->effect_cfg);
+	if (c->effects_ready && !c->effects)
 		c->effects = cdn_effects_new(&c->effect_cfg, NULL);
 	if (!c->effects) fprintf(stderr, "camera-effects: plugin unavailable; frames pass through\n");
 	cdn_effects_on_ready(c->effects, signal_effects_ready, c);
+}
+
+/* The stream starts with the view its controls ask for. */
+static void setup_effects(struct cam *c)
+{
+	start_effects(c, false);
+}
+
+/* The user changed the controls: a running picture glides to the new view. */
+static void change_effects(struct cam *c)
+{
+	if (!c->in)
+		return; /* cam_start_input() sets them up */
+	if (!cdn_effects_update(c->effects, &c->effect_cfg))
+		start_effects(c, !c->effects && !c->effect_cfg.background);
 }
 
 static void effect_capabilities(struct cam *c, struct pw_properties *props)
@@ -378,7 +395,7 @@ static int set_effect_props(struct cam *c, const struct spa_pod *param)
 		(next.background == 2 && !next.replacement[0])) return -EINVAL;
 	if (memcmp(&next, &c->effect_cfg, sizeof(next))) {
 		c->effect_cfg = next;
-		setup_effects(c);
+		change_effects(c);
 	}
 	return 0;
 }
@@ -607,6 +624,11 @@ static void on_effects_ready(void *data, uint64_t count)
 		*oh = (struct spa_meta_header){ .pts = pts ? (int64_t)pts : -1, .seq = seq };
 	pw_stream_queue_buffer(c->out, ob);
 	pw_stream_trigger_process(c->out);
+	/* Back at the whole picture with nothing left to do: frames go direct. */
+	if (!c->effect_cfg.background && cdn_effects_whole(c->effects)) {
+		cdn_effects_free(c->effects);
+		c->effects = NULL;
+	}
 }
 
 static int cam_start_input(struct cam *c);

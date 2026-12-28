@@ -75,7 +75,8 @@ zoom; framing starts at the board's default. Both effects can be combined.
 A fixed zoom also works while framing is off, on outputs that say
 `camera.zoom.manual = true`: it shows the middle of the picture and runs no face
 detection. Turning framing off without naming a zoom resets the zoom, so it
-always gives the whole picture.
+always gives the whole picture. While the camera runs, the picture glides to a
+new zoom, and in and out of framing, within about a second.
 
 The existing `boards.conf` supplies stock framing capability and zoom bounds.
 The 12 MP ultra-wide front sensor (`[sensor:imx958-uw]`, and

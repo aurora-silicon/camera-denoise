@@ -33,6 +33,7 @@ extern "C" {
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 #include <thread>
 #include <vector>
 #include <sys/stat.h>
@@ -48,7 +49,8 @@ struct state {
 	ce_config cfg;
 	cdn_framer framer;
 	cdn_scaler scaler;
-	cv::Ptr<cv::FaceDetectorYN> detector;
+	std::string model;
+	cv::Ptr<cv::FaceDetectorYN> detector;   /* only once framing was on */
 	int dw = 0, dh = 0;
 	bool async = true;
 	cv::Mat small;             /* detect-size luma, of the side that detects */
@@ -179,6 +181,33 @@ void destroy(void *opaque)
 	delete s;
 }
 
+/* Load the face model and start the detector thread. */
+bool start_detector(state *s)
+{
+	const cdn_framing_params &p = s->framer.p;
+	struct stat st;
+	if (stat(s->model.c_str(), &st)) {
+		fprintf(stderr, "camera-framing: no face model at %s\n", s->model.c_str());
+		return false;
+	}
+	s->async = p.detect_async;
+	s->dw = (int)std::min(std::max(p.detect_width, 32u), s->cfg.width);
+	s->dh = std::max(1, (int)std::lround((double)s->cfg.height * s->dw / s->cfg.width));
+	try {
+		/* One thread: detection should not fan out over every core next
+		 * to the camera pipeline. */
+		std::call_once(cv_threads_once, [] { cv::setNumThreads(1); });
+		s->detector = cv::FaceDetectorYN::create(s->model, "", cv::Size(s->dw, s->dh),
+							 p.score_threshold, p.nms_threshold, (int)p.max_faces);
+		if (s->async && s->detector)
+			s->thread = std::thread(detector_thread, s);
+	} catch (const std::exception &e) {
+		fprintf(stderr, "camera-framing: %s\n", e.what());
+		s->detector.release();
+	}
+	return !s->detector.empty();
+}
+
 void *create_with(const ce_config *c, const char *model, const cdn_framing_params *params)
 {
 	if (!c || c->abi != CE_ABI || c->width < 2 || c->height < 2 ||
@@ -197,17 +226,15 @@ void *create_with(const ce_config *c, const char *model, const cdn_framing_param
 	    validated.nms_threshold > 1.0f ||
 	    validated.max_faces == 0 || validated.max_faces > (uint32_t)INT_MAX)
 		return nullptr;
-	struct stat st;
-	if (c->framing && stat(model, &st)) {
-		fprintf(stderr, "camera-framing: no face model at %s\n", model);
-		return nullptr;
-	}
 	state *s = new (std::nothrow) state();
 	if (!s)
 		return nullptr;
 	s->cfg = *c;
+	s->model = model;
 	cdn_framer_init(&s->framer, &validated, c->width, c->height, c->zoom_min, c->zoom_max,
 			c->zoom_default, c->zoom);
+	cdn_framer_set(&s->framer, c->framing != 0, c->zoom);
+	cdn_framer_reset(&s->framer); /* start there, no glide */
 	if (cdn_scaler_init_hw(&s->scaler, c->width, c->height, c->matrix, c->full_range)) {
 		delete s;
 		return nullptr;
@@ -217,25 +244,7 @@ void *create_with(const ce_config *c, const char *model, const cdn_framing_param
 			c->width, c->height);
 	if (c->background)
 		fprintf(stderr, "camera-framing: background effects need the camera-effects backend; framing only\n");
-	if (!c->framing)
-		return s;
-	const cdn_framing_params &p = s->framer.p;
-	s->async = p.detect_async;
-	s->dw = (int)std::min(std::max(p.detect_width, 32u), c->width);
-	s->dh = std::max(1, (int)std::lround((double)c->height * s->dw / c->width));
-	try {
-		/* One thread: detection should not fan out over every core next
-		 * to the camera pipeline. */
-		std::call_once(cv_threads_once, [] { cv::setNumThreads(1); });
-		s->detector = cv::FaceDetectorYN::create(model, "", cv::Size(s->dw, s->dh),
-							 p.score_threshold, p.nms_threshold, (int)p.max_faces);
-		if (s->async)
-			s->thread = std::thread(detector_thread, s);
-	} catch (const std::exception &e) {
-		fprintf(stderr, "camera-framing: %s\n", e.what());
-		s->detector.release();
-	}
-	if (!s->detector) {
+	if (c->framing && !start_detector(s)) {
 		destroy(s);
 		return nullptr;
 	}
@@ -253,16 +262,12 @@ int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 	if (!s || !in || !out)
 		return -EINVAL;
 	pts = timeline(s, pts);
-	const size_t bytes = (size_t)s->cfg.width * s->cfg.height * 3 / 2;
 	cdn_window w;
 	if (!s->cfg.framing) {
-		if (s->cfg.zoom > 1) {
-			/* Without faces the window rests on the fixed zoom. */
-			cdn_framer_step(&s->framer, pts, &w);
-			cdn_nv12_crop_scale(&s->scaler, in, out, &w);
-		} else {
-			memcpy(out, in, bytes);
-		}
+		/* No faces: the window glides to the fixed zoom, or to the whole
+		 * picture, which is only copied. */
+		cdn_framer_step(&s->framer, pts, &w);
+		cdn_nv12_crop_scale(&s->scaler, in, out, &w);
 		return 0;
 	}
 	/* 10 % slack so 10 Hz is every third frame at 30 fps, not every fourth. */
@@ -346,7 +351,35 @@ void reset(void *opaque)
 	s->faces.clear();
 }
 
+int set_view(void *opaque, const ce_config *c)
+{
+	state *s = static_cast<state *>(opaque);
+	if (!s || !c)
+		return -EINVAL;
+	if (c->framing && !s->detector && !start_detector(s))
+		return -ENODEV;
+	if (c->framing != s->cfg.framing) {
+		std::lock_guard<std::mutex> lock(s->mu);
+		s->generation++; /* faces from before the change do not count */
+		s->ready = false;
+		s->detected = false;
+		s->found = 0;
+		s->faces.clear();
+	}
+	s->cfg.framing = c->framing;
+	s->cfg.zoom = c->zoom;
+	cdn_framer_set(&s->framer, c->framing != 0, c->zoom);
+	return 0;
+}
+
+int whole(void *opaque)
+{
+	const state *s = static_cast<const state *>(opaque);
+	return s && cdn_framer_whole(&s->framer);
+}
+
 const ce_ops ops = { CE_ABI, create, process, reset, destroy };
+const ce_view_ops view_ops = { CE_ABI, set_view, whole };
 
 } // namespace
 
@@ -390,6 +423,11 @@ int cdn_framing_using_hw(void *opaque)
 __attribute__((visibility("default"))) const struct ce_ops *camera_effects_entry(void)
 {
 	return &ops;
+}
+
+__attribute__((visibility("default"))) const struct ce_view_ops *camera_effects_view_entry(void)
+{
+	return &view_ops;
 }
 
 }
