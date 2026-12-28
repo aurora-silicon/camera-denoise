@@ -43,6 +43,8 @@ struct cdn_hw_scaler {
 	bool streaming;
 	bool needs_stream_toggle;
 	bool live_crop_seen;
+	bool packed_crop;
+	uint32_t matrix, full_range;
 	bool failed;
 	uint32_t next;
 	int64_t last_use; /* monotonic_ms() of the last finished job, 0 = none */
@@ -176,7 +178,7 @@ static int stream_both(struct cdn_hw_scaler *hw, bool on)
 	return 0;
 }
 
-static void release_device(struct cdn_hw_scaler *hw)
+static void unmap_queues(struct cdn_hw_scaler *hw)
 {
 	if (hw->fd < 0)
 		return;
@@ -193,8 +195,30 @@ static void release_device(struct cdn_hw_scaler *hw)
 			hw->cap_len[i] = 0;
 		}
 	}
+}
+
+static void release_device(struct cdn_hw_scaler *hw)
+{
+	if (hw->fd < 0)
+		return;
+	unmap_queues(hw);
 	close(hw->fd);
 	hw->fd = -1;
+}
+
+/* MSR20 can only scale full frames. Do not infer that ability from a
+ * missing selection ioctl on a generic encoder or a different scaler. */
+static bool allow_packed_crop(const struct v4l2_capability *cap)
+{
+	const char *enable = getenv("CDN_FRAMING_MSR20_PACK");
+
+	return enable && !strcmp(enable, "1") &&
+	       (cap->capabilities & V4L2_CAP_DEVICE_CAPS) &&
+	       (cap->device_caps & V4L2_CAP_STREAMING) &&
+	       !strncmp((const char *)cap->driver, "apple-scaler", sizeof(cap->driver)) &&
+	       !strncmp((const char *)cap->card, "Apple scaler/CSC", sizeof(cap->card)) &&
+	       !strncmp((const char *)cap->bus_info, "platform:505000000.scaler",
+			sizeof(cap->bus_info));
 }
 
 static int try_open_path(struct cdn_hw_scaler *hw, const char *path,
@@ -223,8 +247,16 @@ static int try_open_path(struct cdn_hw_scaler *hw, const char *path,
 	/* Probe crop capability on OUTPUT (filters out M2M devices without crop). */
 	sel.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	sel.target = V4L2_SEL_TGT_CROP_BOUNDS;
-	if (xioctl(fd, VIDIOC_G_SELECTION, &sel) ||
-	    sel.r.left > 0 || sel.r.top > 0 ||
+	int selected = xioctl(fd, VIDIOC_G_SELECTION, &sel);
+	if (selected < 0 && errno == ENOTTY && allow_packed_crop(&cap)) {
+		hw->packed_crop = true;
+		hw->matrix = matrix;
+		hw->full_range = full_range;
+		hw->fd = fd;
+		/* Defer allocation until we know the settled crop dimensions. */
+		return 0;
+	}
+	if (selected || sel.r.left > 0 || sel.r.top > 0 ||
 	    sel.r.width < hw->w || sel.r.height < hw->h) {
 		close(fd);
 		return -ENOTTY;
@@ -419,6 +451,71 @@ static int apply_crop(struct cdn_hw_scaler *hw, const struct v4l2_rect *want)
 	return err;
 }
 
+static bool packed_format_ok(struct cdn_hw_scaler *hw, uint32_t type,
+			     uint32_t w, uint32_t h, uint32_t bpl, uint32_t size)
+{
+	struct v4l2_format f = { .type = type };
+	const struct v4l2_pix_format_mplane *p = &f.fmt.pix_mp;
+
+	return !xioctl(hw->fd, VIDIOC_G_FMT, &f) &&
+	       p->pixelformat == V4L2_PIX_FMT_NV12 && p->num_planes == 1 &&
+	       p->field == V4L2_FIELD_NONE && p->width == w && p->height == h &&
+	       p->plane_fmt[0].bytesperline == bpl && p->plane_fmt[0].sizeimage == size &&
+	       p->ycbcr_enc == (hw->matrix == 601 ? V4L2_YCBCR_ENC_601 : V4L2_YCBCR_ENC_709) &&
+	       p->quantization == (hw->full_range ? V4L2_QUANTIZATION_FULL_RANGE :
+						   V4L2_QUANTIZATION_LIM_RANGE);
+}
+
+static int prepare_packed_crop(struct cdn_hw_scaler *hw, const struct v4l2_rect *r)
+{
+	if (hw->streaming) {
+		if (hw->last_crop.width == r->width && hw->last_crop.height == r->height)
+			return 0;
+		/* All work is synchronous. Both buffers have already been dequeued.
+		 * S_FMT is prohibited until both MMAP queues have been released. */
+		unmap_queues(hw);
+		struct v4l2_requestbuffers release = {
+			.type = HW_OUTQ,
+			.memory = V4L2_MEMORY_MMAP,
+		};
+		if (xioctl(hw->fd, VIDIOC_REQBUFS, &release))
+			return -EIO;
+		release.type = HW_CAPQ;
+		release.count = 0;
+		if (xioctl(hw->fd, VIDIOC_REQBUFS, &release))
+			return -EIO;
+	}
+
+	/* OUTPUT negotiation may change CAPTURE. Read both final formats back. */
+	if (set_nv12_fmt(hw->fd, HW_OUTQ, r->width, r->height, hw->matrix, hw->full_range,
+			 &hw->out_bpl, &hw->out_size) ||
+	    set_nv12_fmt(hw->fd, HW_CAPQ, hw->w, hw->h, hw->matrix, hw->full_range,
+			 &hw->cap_bpl, &hw->cap_size) ||
+	    !packed_format_ok(hw, HW_OUTQ, r->width, r->height, hw->out_bpl, hw->out_size) ||
+	    !packed_format_ok(hw, HW_CAPQ, hw->w, hw->h, hw->cap_bpl, hw->cap_size) ||
+	    setup_mmap_queue(hw, HW_OUTQ) || setup_mmap_queue(hw, HW_CAPQ) ||
+	    stream_both(hw, true))
+		return -EIO;
+	hw->last_crop = *r;
+	hw->next = 0;
+	return 0;
+}
+
+/* Input is a tightly packed NV12 frame. Chroma positions are measured in
+ * byte pairs horizontally and half as many rows vertically. */
+static void pack_nv12_rect(uint8_t *dst, uint32_t bpl, uint32_t w, uint32_t h,
+			   const uint8_t *src, const struct v4l2_rect *r)
+{
+	const uint8_t *y0 = src + (size_t)r->top * w + r->left;
+	const uint8_t *uv0 = src + ((size_t)h + r->top / 2) * w + r->left;
+
+	for (uint32_t y = 0; y < r->height; y++)
+		memcpy(dst + (size_t)y * bpl, y0 + (size_t)y * w, r->width);
+	dst += (size_t)bpl * r->height;
+	for (uint32_t y = 0; y < r->height / 2; y++)
+		memcpy(dst + (size_t)y * bpl, uv0 + (size_t)y * w, r->width);
+}
+
 static void pack_nv12(uint8_t *dst, uint32_t bpl, uint32_t w, uint32_t h,
 		      const uint8_t *src)
 {
@@ -500,6 +597,9 @@ static int dqbuf_mmap(struct cdn_hw_scaler *hw, uint32_t type, uint32_t *idx)
 		if (!xioctl(hw->fd, VIDIOC_DQBUF, &b)) {
 			if (b.index >= HW_NBUF)
 				return -EIO;
+			if (hw->packed_crop && (b.length != 1 || pl.data_offset ||
+			    pl.bytesused != (type == HW_OUTQ ? hw->out_size : hw->cap_size)))
+				return -EIO;
 			*idx = b.index;
 			return (b.flags & V4L2_BUF_FLAG_ERROR) ? -EIO : 0;
 		}
@@ -525,13 +625,18 @@ static int run_job(struct cdn_hw_scaler *hw, const struct v4l2_rect *crop,
 		   const uint8_t *in, uint8_t *out)
 {
 	uint32_t idx, out_idx = 0, cap_idx = 0;
-	int err = apply_crop(hw, crop);
+	int err = hw->packed_crop ? prepare_packed_crop(hw, crop)
+				  : apply_crop(hw, crop);
 
 	if (err)
 		return err == -EINVAL ? -ERANGE : err;
 	idx = hw->next++ % HW_NBUF;
-	if (in)
-		pack_nv12(hw->out_buf[idx], hw->out_bpl, hw->w, hw->h, in);
+	if (in) {
+		if (hw->packed_crop)
+			pack_nv12_rect(hw->out_buf[idx], hw->out_bpl, hw->w, hw->h, in, crop);
+		else
+			pack_nv12(hw->out_buf[idx], hw->out_bpl, hw->w, hw->h, in);
+	}
 	err = qbuf_mmap(hw, HW_CAPQ, idx, 0);
 	if (!err)
 		err = qbuf_mmap(hw, HW_OUTQ, idx, hw->out_size);
@@ -539,6 +644,8 @@ static int run_job(struct cdn_hw_scaler *hw, const struct v4l2_rect *crop,
 		err = dqbuf_mmap(hw, HW_CAPQ, &cap_idx);
 	if (!err)
 		err = dqbuf_mmap(hw, HW_OUTQ, &out_idx);
+	if (!err && hw->packed_crop && (out_idx != idx || cap_idx != idx))
+		err = -EIO;
 	if (err)
 		return err == -ERANGE ? -EIO : err;
 	if (out)

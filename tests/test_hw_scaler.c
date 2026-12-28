@@ -34,6 +34,7 @@ enum mock_kind {
 	KIND_NON_M2M,
 	KIND_NO_CROP,
 	KIND_SCALER,
+	KIND_MSR20,
 };
 
 #define MOCK_FD_BASE 2000
@@ -43,6 +44,8 @@ struct mock_dev {
 	bool used;
 	enum mock_kind kind;
 	uint32_t w, h, bpl, size;
+	struct v4l2_pix_format_mplane source, capture;
+	bool mapped_out, mapped_cap;
 	uint8_t ycbcr_enc, quantization;
 	bool streaming_out, streaming_cap;
 	struct v4l2_rect crop;
@@ -70,6 +73,13 @@ static int stat_streamon;
 static int stat_streamoff;
 static int stat_qbuf;
 static int stat_open;
+static int stat_resize;
+static bool use_msr20;
+static enum fault_case {
+	NO_ERROR, BAD_BUS, BAD_DRIVER, NO_STREAM, SELECT_IO_ERROR,
+	STALE_COLOR, STALE_SIZE, SHORT_FRAME, WRONG_INDEX,
+	WRONG_OFFSET, RELEASE_FAIL, GROW_FAIL
+} fault;
 
 static void mock_reset(void)
 {
@@ -97,6 +107,9 @@ static void mock_reset(void)
 	stat_streamoff = 0;
 	stat_qbuf = 0;
 	stat_open = 0;
+	stat_resize = 0;
+	use_msr20 = false;
+	fault = NO_ERROR;
 }
 
 static struct mock_dev *fd_dev(int fd)
@@ -146,7 +159,7 @@ static int mock_open(const char *path, int flags, ...)
 	else if (!strcmp(path, "/dev/video10"))
 		kind = KIND_NO_CROP;
 	else if (!strcmp(path, "/dev/video17"))
-		kind = KIND_SCALER;
+		kind = use_msr20 ? KIND_MSR20 : KIND_SCALER;
 	else {
 		errno = ENOENT;
 		return -1;
@@ -182,7 +195,9 @@ static void run_mock_job(struct mock_dev *d)
 	const uint8_t *src = d->out_mem[d->queued_out];
 	uint8_t *dst = d->cap_mem[d->queued_cap];
 	const uint32_t w = d->w, h = d->h, bpl = d->bpl;
-	const uint8_t *suv = src + (size_t)bpl * h;
+	const uint32_t src_bpl = d->kind == KIND_MSR20 ? d->source.plane_fmt[0].bytesperline : bpl;
+	const uint32_t src_h = d->kind == KIND_MSR20 ? d->source.height : h;
+	const uint8_t *suv = src + (size_t)src_bpl * src_h;
 	uint8_t *duv = dst + (size_t)bpl * h;
 
 	for (uint32_t y = 0; y < h; y++) {
@@ -192,7 +207,7 @@ static void run_mock_job(struct mock_dev *d)
 			uint32_t sx = (uint32_t)d->crop.left +
 				      (uint32_t)((uint64_t)x * d->crop.width / w);
 
-			dst[(size_t)y * bpl + x] = src[(size_t)sy * bpl + sx];
+			dst[(size_t)y * bpl + x] = src[(size_t)sy * src_bpl + sx];
 		}
 	}
 	for (uint32_t y = 0; y < h / 2; y++) {
@@ -203,8 +218,8 @@ static void run_mock_job(struct mock_dev *d)
 			uint32_t sx = (uint32_t)(d->crop.left / 2) +
 				      (uint32_t)((uint64_t)x * (d->crop.width / 2) / (w / 2));
 
-			duv[(size_t)y * bpl + 2 * x] = suv[(size_t)sy * bpl + 2 * sx];
-			duv[(size_t)y * bpl + 2 * x + 1] = suv[(size_t)sy * bpl + 2 * sx + 1];
+			duv[(size_t)y * bpl + 2 * x] = suv[(size_t)sy * src_bpl + 2 * sx];
+			duv[(size_t)y * bpl + 2 * x + 1] = suv[(size_t)sy * src_bpl + 2 * sx + 1];
 		}
 	}
 	d->out_ready = true;
@@ -226,6 +241,15 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 		cap->device_caps = d->kind == KIND_NON_M2M
 			? V4L2_CAP_VIDEO_CAPTURE
 			: V4L2_CAP_VIDEO_M2M_MPLANE;
+		if (d->kind == KIND_MSR20) {
+			cap->capabilities = V4L2_CAP_DEVICE_CAPS;
+			if (fault != NO_STREAM)
+				cap->device_caps |= V4L2_CAP_STREAMING;
+			strcpy((char *)cap->driver, fault == BAD_DRIVER ? "other" : "apple-scaler");
+			strcpy((char *)cap->card, "Apple scaler/CSC");
+			strcpy((char *)cap->bus_info, fault == BAD_BUS ?
+			       "platform:other" : "platform:505000000.scaler");
+		}
 		return 0;
 	}
 	case VIDIOC_ENUM_FMT: {
@@ -245,6 +269,30 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 			f->fmt.pix_mp.width = 0;
 			return 0;
 		}
+		if (d->kind == KIND_MSR20) {
+			struct v4l2_pix_format_mplane *p = &f->fmt.pix_mp;
+			uint32_t stride = (p->width + 127u) & ~127u;
+
+			CHECK(!d->mapped_out && !d->mapped_cap);
+			CHECK(!d->streaming_out && !d->streaming_cap);
+			CHECK(p->pixelformat == V4L2_PIX_FMT_NV12 && p->num_planes == 1);
+			p->plane_fmt[0].bytesperline = stride;
+			p->plane_fmt[0].sizeimage = stride * (p->height + p->height / 2);
+			if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+				d->source = *p;
+				d->crop = (struct v4l2_rect){ 0, 0, p->width, p->height };
+			} else {
+				CHECK(p->width <= 4 * d->source.width && p->height <= 4 * d->source.height);
+				CHECK(p->ycbcr_enc == d->source.ycbcr_enc);
+				CHECK(p->quantization == d->source.quantization);
+				d->capture = *p;
+				d->w = p->width;
+				d->h = p->height;
+				d->bpl = stride;
+				d->size = p->plane_fmt[0].sizeimage;
+			}
+			return 0;
+		}
 		d->w = f->fmt.pix_mp.width;
 		d->h = f->fmt.pix_mp.height;
 		d->bpl = d->w + bpl_padding;
@@ -255,7 +303,23 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 		f->fmt.pix_mp.plane_fmt[0].sizeimage = d->size;
 		return 0;
 	}
+	case VIDIOC_G_FMT: {
+		struct v4l2_format *f = arg;
+
+		CHECK(d->kind == KIND_MSR20);
+		f->fmt.pix_mp = f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ?
+			d->source : d->capture;
+		if (fault == STALE_SIZE)
+			f->fmt.pix_mp.width += 2;
+		if (fault == STALE_COLOR)
+			f->fmt.pix_mp.quantization = V4L2_QUANTIZATION_DEFAULT;
+		return 0;
+	}
 	case VIDIOC_G_SELECTION: {
+		if (d->kind == KIND_MSR20 && fault == SELECT_IO_ERROR) {
+			errno = EIO;
+			return -1;
+		}
 		struct v4l2_selection *s = arg;
 
 		if (d->kind != KIND_SCALER) {
@@ -297,6 +361,28 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 	case VIDIOC_REQBUFS: {
 		struct v4l2_requestbuffers *rb = arg;
 
+		if (d->kind == KIND_MSR20) {
+			bool *mapped = rb->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ?
+				&d->mapped_out : &d->mapped_cap;
+
+			if (!rb->count) {
+				CHECK(!live_maps && !d->streaming_cap && !d->streaming_out);
+				if (fault == RELEASE_FAIL) {
+					errno = EBUSY;
+					return -1;
+				}
+				*mapped = false;
+				return 0;
+			}
+			if (fault == GROW_FAIL && rb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+				errno = ENOMEM;
+				return -1;
+			}
+			CHECK(!*mapped);
+			*mapped = true;
+			if (rb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+				stat_resize++;
+		}
 		if (fail_reqbufs) {
 			errno = ENOMEM;
 			return -1;
@@ -308,6 +394,8 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 		struct v4l2_buffer *b = arg;
 
 		b->m.planes[0].length = fail_querybuf_short ? d->size - 1 : d->size;
+		if (d->kind == KIND_MSR20 && b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+			b->m.planes[0].length = d->source.plane_fmt[0].sizeimage;
 		b->m.planes[0].m.mem_offset =
 			(b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ? 0x10000000u : 0x20000000u) +
 			b->index * 0x1000000u;
@@ -337,6 +425,12 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 		struct v4l2_buffer *b = arg;
 
 		stat_qbuf++;
+		if (d->kind == KIND_MSR20) {
+			CHECK(d->mapped_out && d->mapped_cap && d->streaming_out && d->streaming_cap);
+			CHECK(b->m.planes[0].data_offset == 0);
+			CHECK(b->m.planes[0].bytesused == (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ?
+			      d->source.plane_fmt[0].sizeimage : 0));
+		}
 		if (b->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 			d->queued_cap = b->index;
 		} else {
@@ -365,6 +459,16 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 		} else {
 			b->index = d->queued_out;
 			d->out_ready = false;
+		}
+		if (d->kind == KIND_MSR20) {
+			b->m.planes[0].bytesused = b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ?
+				d->source.plane_fmt[0].sizeimage : d->size;
+			if (fault == SHORT_FRAME)
+				b->m.planes[0].bytesused--;
+			if (fault == WRONG_OFFSET)
+				b->m.planes[0].data_offset = 2;
+			if (fault == WRONG_INDEX)
+				b->index ^= 1;
 		}
 		if (dqbuf_error_flag)
 			b->flags = V4L2_BUF_FLAG_ERROR;
@@ -794,6 +898,132 @@ static void test_wake_in_background(void)
 	free(out);
 }
 
+/* T8132 uses full-frame NV12 input with 128-byte-aligned rows. The mock
+ * resize uses nearest neighbor, so exercise every byte of both planes.
+ * This verifies packing and queue order, not the silicon's filter response. */
+static void check_msr20_pixels(const uint8_t *in, const uint8_t *out,
+			       uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+	unsigned wrong = 0;
+
+	for (unsigned j = 0; j < 208; j++) {
+		for (unsigned i = 0; i < 336; i++) {
+			unsigned from = (y + j * h / 208) * 336 + x + i * w / 336;
+			wrong += out[j * 336 + i] != in[from];
+		}
+	}
+	for (unsigned j = 0; j < 104; j++) {
+		for (unsigned i = 0; i < 336; i += 2) {
+			unsigned from = (208 + y / 2 + j * h / 208) * 336 + x + 2 * (i * w / 672);
+			unsigned to = (208 + j) * 336 + i;
+			wrong += out[to] != in[from];
+			wrong += out[to + 1] != in[from + 1];
+		}
+	}
+	CHECK(wrong == 0);
+}
+
+static void test_msr20(void)
+{
+	const unsigned w = 336, h = 208, n = w * h * 3 / 2;
+	uint8_t *in = calloc(1, n), *out = calloc(1, n), *ref = calloc(1, n);
+	struct cdn_window crop = { 54, 22, 168, 104 };
+	struct cdn_window zoom = { 36, 18, 264, 176 };
+	struct cdn_scaler s, cpu;
+
+	CHECK(in && out && ref);
+	fill_pattern(in, w, h);
+	mock_reset();
+	use_msr20 = true;
+	unsetenv("CDN_FRAMING_MSR20_PACK");
+	CHECK(!cdn_hw_scaler_open(w, h, 709, 1));
+	CHECK(!live_fds && !live_maps && !stat_qbuf);
+	setenv("CDN_FRAMING_MSR20_PACK", "1", 1);
+	setenv("CDN_FRAMING_NO_HW_SCALER", "1", 1);
+	CHECK(!cdn_hw_scaler_open(w, h, 709, 1));
+	unsetenv("CDN_FRAMING_NO_HW_SCALER");
+	for (fault = BAD_BUS; fault <= SELECT_IO_ERROR; fault++) {
+		CHECK(!cdn_hw_scaler_open(w, h, 709, 1));
+		CHECK(!live_fds && !live_maps && !stat_qbuf);
+	}
+	fault = NO_ERROR;
+	CHECK(!cdn_scaler_init_hw(&s, w, h, 709, 1));
+	CHECK(!cdn_scaler_init(&cpu, w, h));
+	CHECK(cdn_scaler_using_hw(&s) && live_fds == 1 && !live_maps);
+	if (!s.hw)
+		exit(1);
+	/* First settled frame wakes the scaler in the background; second uses it. */
+	cdn_nv12_crop_scale(&s, in, out, &crop);
+	wait_woken(&s);
+	CHECK(stat_qbuf == 2 && stat_resize == 1 && !stat_s_selection);
+	cdn_nv12_crop_scale(&s, in, out, &crop);
+	CHECK(stat_qbuf == 4 && stat_resize == 1 && !stat_s_selection);
+	CHECK(s.hw->out_bpl == 256 && s.hw->cap_bpl == 384);
+	CHECK(!cdn_hw_scaler_live_crop(s.hw));
+	check_msr20_pixels(in, out, 54, 22, 168, 104);
+
+	/* Sub-pixel movement must stay bit-identical to the CPU. */
+	for (unsigned step = 1; step <= 8; step++) {
+		crop.x = 54 + step / 4.0;
+		cdn_nv12_crop_scale(&cpu, in, ref, &crop);
+		cdn_nv12_crop_scale(&s, in, out, &crop);
+		CHECK(!memcmp(out, ref, n) && stat_qbuf == 4);
+	}
+	cdn_nv12_crop_scale(&s, in, out, &crop);
+	CHECK(stat_qbuf == 4);
+	cdn_nv12_crop_scale(&s, in, out, &crop);
+	CHECK(stat_qbuf == 6 && stat_resize == 1 && !stat_streamoff);
+	check_msr20_pixels(in, out, 56, 22, 168, 104);
+
+	CHECK(!cdn_hw_scaler_crop_scale(s.hw, in, out, &zoom));
+	CHECK(stat_qbuf == 8 && stat_resize == 2 && stat_streamoff == 2);
+	CHECK(s.hw->out_bpl == 384 && s.hw->cap_bpl == 384);
+	check_msr20_pixels(in, out, 36, 18, 264, 176);
+	CHECK(cdn_hw_scaler_crop_scale(s.hw, in, out,
+	      &(struct cdn_window){ 0, 0, 64, 64 }) == -ERANGE);
+	CHECK(stat_qbuf == 8 && cdn_hw_scaler_active(s.hw));
+	CHECK(!cdn_hw_scaler_crop_scale(s.hw, in, out,
+	      &(struct cdn_window){ 0, 0, w, h }));
+	CHECK(!memcmp(in, out, n) && stat_qbuf == 8);
+	fault = RELEASE_FAIL;
+	CHECK(cdn_hw_scaler_crop_scale(s.hw, in, out, &crop) == -EIO);
+	CHECK(!live_fds && !live_maps && !cdn_scaler_using_hw(&s));
+	cdn_scaler_free(&s);
+
+	for (unsigned i = STALE_COLOR; i <= GROW_FAIL + 2; i++) {
+		if (i == RELEASE_FAIL)
+			continue;
+		mock_reset();
+		use_msr20 = true;
+		if (i == GROW_FAIL + 1)
+			poll_timeout = 1;
+		else if (i == GROW_FAIL + 2)
+			dqbuf_error_flag = true;
+		else
+			fault = (enum fault_case)i;
+		CHECK(!cdn_scaler_init_hw(&s, w, h, 601, 0));
+		CHECK(cdn_scaler_using_hw(&s));
+		memset(out, 0, n);
+		cdn_nv12_crop_scale(&s, in, out, &crop);
+		wait_woken(&s);
+		cdn_nv12_crop_scale(&s, in, out, &crop);
+		cdn_nv12_crop_scale(&cpu, in, ref, &crop);
+		CHECK(!memcmp(out, ref, n));
+		CHECK(!live_fds && !live_maps && !cdn_scaler_using_hw(&s));
+		int jobs = stat_qbuf;
+		cdn_nv12_crop_scale(&s, in, out, &crop);
+		CHECK(!memcmp(out, ref, n) && jobs == stat_qbuf && !stat_s_selection);
+		cdn_scaler_free(&s);
+	}
+	fill_pattern(ref, w, h);
+	CHECK(!memcmp(in, ref, n));
+	cdn_scaler_free(&cpu);
+	unsetenv("CDN_FRAMING_MSR20_PACK");
+	free(in);
+	free(out);
+	free(ref);
+}
+
 int main(void)
 {
 	test_wake_in_background();
@@ -801,6 +1031,7 @@ int main(void)
 	test_ebusy_stream_toggle_fallback();
 	test_disable_and_error_cleanup();
 	test_smooth_pan_zoom_and_drift_limit();
+	test_msr20();
 	if (fails)
 		fprintf(stderr, "%d failures\n", fails);
 	return fails != 0;
