@@ -436,8 +436,7 @@ static void on_in_process(void *data)
 		}
 		c->last_pts = (uint64_t)ih->pts;
 	}
-	fps = c->fmt.framerate.denom ?
-		(float)c->fmt.framerate.num / (float)c->fmt.framerate.denom : c->fps_meas;
+	fps = cdn_trigger_fps(c->fmt.framerate.num, c->fmt.framerate.denom, c->fps_meas);
 
 	/* what the sensor is doing */
 	refresh_cam_sensor(c);
