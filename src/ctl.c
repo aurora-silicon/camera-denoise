@@ -414,7 +414,7 @@ struct ctl_app {
 
 static void print_node(const struct ctl_node *n)
 {
-	printf("node=%u name=%s source=%s framing.supported=%s framing=%s zoom=%.3f zoom.min=%.3f zoom.max=%.3f zoom.default=%.3f background=%s",
+	printf("node=%u name=%s source=%s framing.supported=%s framing=%s zoom=%.3f zoom.min=%.3f zoom.max=%.3f zoom.default=%.3f zoom.manual=%s background=%s",
 	       n->id,
 	       n->name[0] ? n->name : "-",
 	       n->source_path[0] ? n->source_path : "-",
@@ -424,6 +424,7 @@ static void print_node(const struct ctl_node *n)
 	       n->st.zoom_min,
 	       n->st.zoom_max,
 	       n->st.zoom_default,
+	       n->st.zoom_manual ? "true" : "false",
 	       n->st.background[0] ? n->st.background : "off");
 	if (n->st.bg_path[0])
 		printf(" background.path=%s", n->st.bg_path);
@@ -460,6 +461,9 @@ static void on_node_info(void *data, const struct pw_node_info *info)
 	v = spa_dict_lookup(info->props, "camera.zoom.default");
 	if (v)
 		parse_float_exact(v, &n->st.zoom_default);
+	v = spa_dict_lookup(info->props, "camera.zoom.manual");
+	if (v)
+		n->st.zoom_manual = strcmp(v, "true") == 0;
 }
 
 static void finish_apply(struct ctl_app *a)

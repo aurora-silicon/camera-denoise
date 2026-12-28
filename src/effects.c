@@ -138,12 +138,12 @@ struct cdn_effects *cdn_effects_new(const struct ce_config *cfg, const struct ce
 	if (!ops) {
 		if (cfg->background) {
 			ops = load_one(&backend);
-			if (cfg->framing) {
+			if (cdn_effects_crop(cfg)) {
 				const struct ce_ops *f = load_one(&framing);
 				/* Without the backend the framing plugin frames only. */
 				if (ops) frame_ops = f; else { ops = f; framing_alone = 1; }
 			}
-		} else if (cfg->framing) {
+		} else if (cdn_effects_crop(cfg)) {
 			ops = load_one(&framing);
 		}
 	}
@@ -159,6 +159,7 @@ struct cdn_effects *cdn_effects_new(const struct ce_config *cfg, const struct ce
 	if (frame_ops) {
 		s->frame_ops = frame_ops;
 		s->cfg.framing = 0;              /* the backend does the background */
+		s->cfg.zoom = 0;
 		s->frame_cfg = *cfg;
 		s->frame_cfg.background = 0;     /* the framing plugin frames */
 		s->frame_cfg.replacement[0] = 0;

@@ -181,6 +181,26 @@ int main(int argc, char **argv)
 		CHECK(detections == 0);
 		ops->destroy(s);
 	}
+	/* A fixed zoom without framing: the middle of the picture from the first
+	 * frame on, standing still, with neither the model nor a detection. */
+	cfg.background = 0;
+	cfg.zoom = 2.0f;
+	s = cdn_framing_create(&cfg, "/nonexistent/model.onnx", NULL);
+	CHECK(s);
+	if (s) {
+		for (unsigned i = 0; i < 40; i++) {
+			memset(out, 0, bytes);
+			CHECK(ops->process(s, in, out, pts + i * 33333333ull) == 0);
+			CHECK(out[(H / 2) * W + W / 2 + 75] == 235 && out[(H / 2) * W + W / 2 + 85] != 235);
+			CHECK(out[(H / 2) * W + W / 2 - 75] == 235 && out[(H / 2) * W + W / 2 - 85] != 235);
+			if (i == 20) ops->reset(s);
+		}
+		cdn_framing_idle(s);
+		cdn_framing_stats(s, &detections, &faces, &detect_ms);
+		CHECK(detections == 0 && faces == 0);
+		ops->destroy(s);
+	}
+	cfg.background = 1;
 	/* Manual zoom 2, framing and background both requested: framing only. */
 	cfg.framing = 1;
 	cfg.zoom = 2.0f;

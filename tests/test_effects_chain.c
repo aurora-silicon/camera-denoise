@@ -21,10 +21,10 @@ static void place(const char *src, const char *name)
 	if (src && symlink(src, path)) perror("symlink");
 }
 /* Run one frame through; returns bytes 0..2 of the output or -1. */
-static int run(int background, int framing, uint8_t mark[3])
+static int run_zoom(int background, int framing, float zoom, uint8_t mark[3])
 {
 	struct ce_config cfg = { .abi = CE_ABI, .width = 8, .height = 4, .background = (uint32_t)background,
-				 .framing = (uint32_t)framing, .zoom_min = 1, .zoom_max = 2, .zoom_default = 1 };
+				 .framing = (uint32_t)framing, .zoom_min = 1, .zoom_max = 2, .zoom_default = 1, .zoom = zoom };
 	struct cdn_effects *e = cdn_effects_new(&cfg, NULL);
 	if (!e) return -1;
 	uint8_t src[48], dst[48];
@@ -42,6 +42,10 @@ static int run(int background, int framing, uint8_t mark[3])
 	memcpy(mark, dst, 3);
 	return 0;
 }
+static int run(int background, int framing, uint8_t mark[3])
+{
+	return run_zoom(background, framing, 0, mark);
+}
 static int child(const char *bg, const char *fr, int which)
 {
 	uint8_t m[3];
@@ -54,17 +58,22 @@ static int child(const char *bg, const char *fr, int which)
 		CHECK(!cdn_effects_framing_available());
 		CHECK(run(0, 1, m) == -1);
 		CHECK(run(1, 1, m) == 0 && m[0] == 0xb0 && m[1] == 77);
+		CHECK(run_zoom(0, 0, 2, m) == -1);
 		break;
 	case 1: /* framing plugin only */
 		CHECK(cdn_effects_framing_available());
 		CHECK(run(0, 1, m) == 0 && m[0] == 77 && m[1] == 0xf0 && m[2] == 77);
 		CHECK(run(1, 1, m) == 0 && m[1] == 0xf0 && m[2] == 77); /* frames only */
+		/* A fixed zoom needs the plugin without framing too, 1x does not. */
+		CHECK(run_zoom(0, 0, 2, m) == 0 && m[0] == 77 && m[1] == 0xf0 && m[2] == 77);
+		CHECK(run_zoom(0, 0, 1, m) == -1 && run_zoom(0, 0, 0, m) == -1);
 		break;
 	case 2: /* both: background, then framing */
 		CHECK(cdn_effects_framing_available());
 		CHECK(run(1, 1, m) == 0 && m[0] == 0xb0 && m[1] == 0xf0 && m[2] == 77);
 		CHECK(run(0, 1, m) == 0 && m[0] == 77 && m[1] == 0xf0);
 		CHECK(run(1, 0, m) == 0 && m[0] == 0xb0 && m[1] == 77);
+		CHECK(run_zoom(1, 0, 2, m) == 0 && m[0] == 0xb0 && m[1] == 0xf0 && m[2] == 77);
 		break;
 	}
 	return failures ? 1 : 0;

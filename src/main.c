@@ -273,9 +273,9 @@ static void setup_effects(struct cam *c)
 {
 	cdn_effects_free(c->effects);
 	c->effects = NULL;
-	if (!c->have_fmt || (!c->effect_cfg.background && !c->effect_cfg.framing)) return;
+	if (!c->have_fmt || (!c->effect_cfg.background && !cdn_effects_crop(&c->effect_cfg))) return;
 	const struct cdn_framing_cfg *board = &c->app->cfg.framing;
-	if (c->effect_cfg.framing && !framing_supported(c->app)) {
+	if (cdn_effects_crop(&c->effect_cfg) && !framing_supported(c->app)) {
 		fprintf(stderr, "camera-effects: framing unsupported by this board\n");
 		return;
 	}
@@ -309,6 +309,8 @@ static void effect_capabilities(struct cam *c, struct pw_properties *props)
 	pw_properties_setf(props, "camera.zoom.min", "%.3f", board->minimum);
 	pw_properties_setf(props, "camera.zoom.max", "%.3f", board->maximum);
 	pw_properties_setf(props, "camera.zoom.default", "%.3f", board->default_zoom);
+	/* A fixed zoom also works without framing. */
+	pw_properties_set(props, "camera.zoom.manual", framing_supported(c->app) ? "true" : "false");
 }
 
 static const struct spa_pod *effect_props(struct cam *c, struct spa_pod_builder *b)
@@ -336,7 +338,7 @@ static int set_effect_props(struct cam *c, const struct spa_pod *param)
 	const struct spa_pod *p;
 	const char *key = NULL, *value;
 	struct ce_config next = c->effect_cfg;
-	bool enabled;
+	bool enabled, framing_off = false, zoom_set = false;
 	if (!prop || !spa_pod_is_struct(&prop->value)) return -EINVAL;
 	SPA_POD_STRUCT_FOREACH(&prop->value, p) {
 		if (!key) {
@@ -352,20 +354,26 @@ static int set_effect_props(struct cam *c, const struct spa_pod *param)
 		} else if (!strcmp(key, "camera.framing")) {
 			if (spa_pod_get_bool(p, &enabled)) return -EINVAL;
 			next.framing = enabled;
+			framing_off = !enabled;
 		} else if (!strcmp(key, "camera.zoom")) {
 			if (spa_pod_get_float(p, &next.zoom)) {
 				double d;
 				if (spa_pod_get_double(p, &d)) return -EINVAL;
 				next.zoom = (float)d;
 			}
+			zoom_set = true;
 		} else if (!strcmp(key, "camera.background.path")) {
 			if (spa_pod_get_string(p, &value) || strlen(value) >= sizeof(next.replacement)) return -EINVAL;
 			snprintf(next.replacement, sizeof(next.replacement), "%s", value);
 		} else return -EINVAL;
 		key = NULL;
 	}
+	/* Turning framing off alone gives the whole picture, not the zoom it had. */
+	if (framing_off && !zoom_set)
+		next.zoom = 0;
 	const struct cdn_framing_cfg *board = &c->app->cfg.framing;
-	if (key || !isfinite(next.zoom) || (next.framing && !framing_supported(c->app)) ||
+	if (key || !isfinite(next.zoom) ||
+		(cdn_effects_crop(&next) && !framing_supported(c->app)) ||
 		(next.zoom != 0 && (next.zoom < board->minimum || next.zoom > board->maximum)) ||
 		(next.background == 2 && !next.replacement[0])) return -EINVAL;
 	if (memcmp(&next, &c->effect_cfg, sizeof(next))) {
@@ -1225,7 +1233,7 @@ static void apply_config_to_cams(struct app *a)
 	spa_list_for_each(c, &a->cams, link) {
 		cdn_trigger_init(&c->trig, &a->cfg.trig, a->cfg.mode);
 		if (!framing_supported(a))
-			c->effect_cfg.framing = 0;
+			c->effect_cfg.framing = c->effect_cfg.zoom = 0;
 		if (c->effect_cfg.zoom != 0 &&
 		    (c->effect_cfg.zoom < a->cfg.framing.minimum ||
 		     c->effect_cfg.zoom > a->cfg.framing.maximum))

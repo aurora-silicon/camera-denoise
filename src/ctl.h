@@ -39,6 +39,7 @@ struct cdn_ctl_state {
 	float zoom_min;
 	float zoom_max;
 	float zoom_default;
+	bool zoom_manual; /* a fixed zoom also works without framing */
 
 	bool have_props;
 	bool framing;

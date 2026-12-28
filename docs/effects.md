@@ -35,6 +35,9 @@ aurora-camera-denoise --ctl framing=off
 aurora-camera-denoise --ctl framing=on,zoom=2.0
 aurora-camera-denoise --ctl zoom=auto
 
+# Fixed zoom on the middle of the picture, following nobody
+aurora-camera-denoise --ctl framing=off,zoom=2.0
+
 # Background blur or replacement on a named stream
 aurora-camera-denoise --stream work-call --ctl background=blur
 aurora-camera-denoise --stream work-call --ctl background=replace:/path/to/background.png
@@ -69,6 +72,10 @@ Unknown/malformed controls, unsupported framing, out-of-range zoom, or replaceme
 without an image path leave the previous choices in place and log a diagnostic.
 Settings last for that output's lifetime. `camera.zoom = 0.0` means automatic
 zoom; framing starts at the board's default. Both effects can be combined.
+A fixed zoom also works while framing is off, on outputs that say
+`camera.zoom.manual = true`: it shows the middle of the picture and runs no face
+detection. Turning framing off without naming a zoom resets the zoom, so it
+always gives the whole picture.
 
 The existing `boards.conf` supplies stock framing capability and zoom bounds.
 The 12 MP ultra-wide front sensor (`[sensor:imx958-uw]`, and

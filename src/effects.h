@@ -4,6 +4,12 @@
 #include "backend.h"
 #include "camera_effects.h"
 struct cdn_effects;
+/* Whether the framing plugin has work to do: Center Stage, or a fixed zoom
+ * without it, which shows the middle of the picture. */
+static inline int cdn_effects_crop(const struct ce_config *c)
+{
+	return c->framing || c->zoom > 1;
+}
 /* Bounded SPSC input/output queues, owned frame storage and a non-RT worker.
  * new/free belong on the main loop. submit/take have one caller. A NULL ops
  * loads the optional model plugin. Injectable ops are for deterministic tests. */

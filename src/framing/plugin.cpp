@@ -9,6 +9,9 @@
  * later frame. A detection still running when the next one is due is not
  * queued; that frame is simply not sampled.
  *
+ * Without framing, a fixed zoom shows the middle of the picture and follows
+ * nobody: no face model, no detection.
+ *
  * Framing only: background blur/replacement requests are ignored (the frame
  * passes through, or is framed when framing is also on). C++ only because
  * OpenCV is; the exported entry point is C. */
@@ -195,7 +198,7 @@ void *create_with(const ce_config *c, const char *model, const cdn_framing_param
 	    validated.max_faces == 0 || validated.max_faces > (uint32_t)INT_MAX)
 		return nullptr;
 	struct stat st;
-	if (stat(model, &st)) {
+	if (c->framing && stat(model, &st)) {
 		fprintf(stderr, "camera-framing: no face model at %s\n", model);
 		return nullptr;
 	}
@@ -212,6 +215,10 @@ void *create_with(const ce_config *c, const char *model, const cdn_framing_param
 	if (cdn_scaler_using_hw(&s->scaler))
 		fprintf(stderr, "camera-framing: using V4L2 M2M hardware scaler (%ux%u)\n",
 			c->width, c->height);
+	if (c->background)
+		fprintf(stderr, "camera-framing: background effects need the camera-effects backend; framing only\n");
+	if (!c->framing)
+		return s;
 	const cdn_framing_params &p = s->framer.p;
 	s->async = p.detect_async;
 	s->dw = (int)std::min(std::max(p.detect_width, 32u), c->width);
@@ -232,8 +239,6 @@ void *create_with(const ce_config *c, const char *model, const cdn_framing_param
 		destroy(s);
 		return nullptr;
 	}
-	if (c->background)
-		fprintf(stderr, "camera-framing: background effects need the camera-effects backend; framing only\n");
 	return s;
 }
 
@@ -249,8 +254,15 @@ int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 		return -EINVAL;
 	pts = timeline(s, pts);
 	const size_t bytes = (size_t)s->cfg.width * s->cfg.height * 3 / 2;
+	cdn_window w;
 	if (!s->cfg.framing) {
-		memcpy(out, in, bytes);
+		if (s->cfg.zoom > 1) {
+			/* Without faces the window rests on the fixed zoom. */
+			cdn_framer_step(&s->framer, pts, &w);
+			cdn_nv12_crop_scale(&s->scaler, in, out, &w);
+		} else {
+			memcpy(out, in, bytes);
+		}
 		return 0;
 	}
 	/* 10 % slack so 10 Hz is every third frame at 30 fps, not every fourth. */
@@ -304,7 +316,6 @@ int process(void *opaque, const uint8_t *in, uint8_t *out, uint64_t pts)
 		std::lock_guard<std::mutex> lock(s->mu);
 		s->found = (unsigned)s->faces.size();
 	}
-	cdn_window w;
 	cdn_framer_step(&s->framer, pts, &w);
 	cdn_nv12_crop_scale(&s->scaler, in, out, &w);
 	return 0;
