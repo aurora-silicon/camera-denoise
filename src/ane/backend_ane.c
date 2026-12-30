@@ -37,6 +37,8 @@
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
 #define ANE_NEON 1
 #endif
 
@@ -93,6 +95,7 @@ struct ane {
 	size_t in_size, out_size;
 	/* in and out are the driver's surfaces, mapped (lengths in_map, out_map) */
 	bool mapped;
+	bool fp16;
 	size_t in_map, out_map;
 	_Float16 lut[256];	/* u8 code -> fp16 in [0, 1] */
 };
@@ -203,6 +206,9 @@ static void *ane_create(int width, int height, int threads)
 	a = calloc(1, sizeof(*a));
 	if (!a)
 		return NULL;
+#ifdef ANE_NEON
+	a->fp16 = getauxval(AT_HWCAP) & HWCAP_ASIMDHP;
+#endif
 	a->fd = -1;
 	a->gw = width / 2;
 	a->gh = height / 2;
@@ -293,6 +299,32 @@ static inline _Float16 *plane(_Float16 *base, size_t row, int gh, int c)
 	return (_Float16 *)((uint8_t *)base + (size_t)c * row * gh);
 }
 
+#ifdef ANE_NEON
+/* x / 256 is exact in FP16. Add (x / 256) / 255 with one rounding
+ * to get the same FP16 values as the lookup table for all 256 codes.
+ * Multiplying x by the FP16 reciprocal directly misses ten of them. */
+__attribute__((target("+fp16")))
+static int pack_fp16(const uint8_t *src, _Float16 *p0, _Float16 *p1, int gw)
+{
+	const float16x8_t scale = vdupq_n_f16(1.0f / 255.0f);
+	int x = 0;
+
+	for (; x + 16 <= gw; x += 16) {
+		uint8x16x2_t v = vld2q_u8(src + 2 * x);
+
+		for (int c = 0; c < 2; c++) {
+			float16_t *p = (float16_t *)(c ? p1 : p0) + x;
+			float16x8_t lo = vcvtq_n_f16_u16(vmovl_u8(vget_low_u8(v.val[c])), 8);
+			float16x8_t hi = vcvtq_n_f16_u16(vmovl_high_u8(v.val[c]), 8);
+
+			vst1q_f16(p, vfmaq_f16(lo, lo, scale));
+			vst1q_f16(p + 8, vfmaq_f16(hi, hi, scale));
+		}
+	}
+	return x;
+}
+#endif
+
 static int ane_process(void *state, const struct cdn_frame *in, struct cdn_frame *out,
 		       const struct cdn_frame_info *info, float strength)
 {
@@ -318,6 +350,8 @@ static int ane_process(void *state, const struct cdn_frame *in, struct cdn_frame
 			_Float16 *p1 = (_Float16 *)((uint8_t *)plane(a->in, a->row, a->gh, 2 * by + 1) + (size_t)y * a->row);
 			int x = 0;
 #ifdef ANE_NEON
+			if (a->fp16)
+				x = pack_fp16(src, p0, p1, a->gw);
 			/* base ARMv8 only: u8 -> f32 * 1/255 -> f16 (no FP16 arithmetic) */
 			const float32x4_t scale = vdupq_n_f32(1.0f / 255.0f);
 			for (; x + 16 <= a->gw; x += 16) {
