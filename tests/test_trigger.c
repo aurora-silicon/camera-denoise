@@ -106,6 +106,35 @@ int main(void)
 		cdn_noise_tracker_free(&nt);
 	}
 
+	/* Unlisted board defaults (enter_gain = 0, enter_noise = -1) keep the
+	 * low-light stage off in auto mode; shipped IMX558 thresholds
+	 * (2304/1792 gain, 7/5 noise) arm both signals with hysteresis. */
+	{
+		struct cdn_trigger_cfg unpop = { .enter_gain = 0, .exit_gain = 0,
+						 .enter_noise = -1, .exit_noise = -1,
+						 .fps_threshold = 30, .ramp_down_frames = 30 };
+		struct cdn_trigger_cfg imx558 = { .enter_gain = 2304, .exit_gain = 1792,
+						  .enter_noise = 7, .exit_noise = 5,
+						  .fps_threshold = 30, .ramp_down_frames = 30 };
+
+		cdn_trigger_init(&t, &unpop, CDN_MODE_AUTO);
+		CHECK(cdn_trigger_step(&t, 8192, 25.0f, 30) == 0);
+		cdn_trigger_init(&t, &unpop, CDN_MODE_ON);
+		CHECK(cdn_trigger_step(&t, 0, -1, 30) == 1);
+
+		cdn_trigger_init(&t, &imx558, CDN_MODE_AUTO);
+		CHECK(cdn_trigger_step(&t, 2303, 6.9f, 30) == 0);
+		CHECK(cdn_trigger_step(&t, 2304, 4.0f, 30) == 1);
+		CHECK(cdn_trigger_step(&t, 1792, 4.0f, 30) == 1);
+		CHECK(cdn_trigger_step(&t, 1791, 4.0f, 30) < 1);
+
+		cdn_trigger_init(&t, &imx558, CDN_MODE_AUTO);
+		CHECK(cdn_trigger_step(&t, 0, 6.9f, 30) == 0);
+		CHECK(cdn_trigger_step(&t, 0, 7.0f, 30) == 1);
+		CHECK(cdn_trigger_step(&t, 0, 5.0f, 30) == 1);
+		CHECK(cdn_trigger_step(&t, 0, 4.9f, 30) < 1);
+	}
+
 	printf(fails ? "FAIL\n" : "PASS\n");
 	return fails != 0;
 }
