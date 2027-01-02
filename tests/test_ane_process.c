@@ -33,6 +33,58 @@ static int mock_ioctl(int fd, unsigned long req, void *arg)
 #include "../src/ane/backend_ane.c"
 #undef ioctl
 
+/* All 256 codes in each plane, a scalar tail and padding in both layouts. */
+static void check_input(bool fp16)
+{
+	enum { gw = 259, h = 4, w = gw * 2, stride = w + 7, pitch = (gw + 31) & ~31 };
+	uint8_t y[stride * h], uv[stride * h / 2];
+	uint8_t out_y[stride * h], out_uv[stride * h / 2];
+	struct cdn_frame in = { y, uv, w, h, stride, stride };
+	struct cdn_frame out = { out_y, out_uv, w, h, stride, stride };
+	_Float16 input[IN_PLANES * pitch * (h / 2)];
+	_Float16 residual[IN_PLANES * pitch * (h / 2)] = { 0 };
+	struct ane a = {
+		.fd = -1, .gw = gw, .gh = h / 2, .row = pitch * sizeof(_Float16),
+		.in = input, .out = residual, .mapped = true, .fp16 = fp16,
+	};
+
+	for (int i = 0; i < 256; i++)
+		a.lut[i] = (_Float16)(i / 255.0f);
+	memset(y, 0, sizeof(y));
+	for (size_t i = 0; i < sizeof(uv); i++)
+		uv[i] = (uint8_t)(i * 13);
+	memset(out_y, 0xa5, sizeof(out_y));
+	memset(out_uv, 0xa5, sizeof(out_uv));
+	for (int r = 0; r < h; r++)
+		for (int x = 0; x < w; x++)
+			y[r * stride + x] = (uint8_t)(x / 2 + 17 * (x % 2) + 43 * r);
+	for (size_t i = 0; i < sizeof(input) / sizeof(input[0]); i++)
+		input[i] = -1;
+	CHECK(ane_process(&a, &in, &out, NULL, 1.0f) == 0);
+	/* A zero residual must preserve the frame and leave row padding alone. */
+	for (int r = 0; r < h; r++) {
+		CHECK(!memcmp(out_y + r * stride, y + r * stride, w));
+		if (r < h / 2)
+			CHECK(!memcmp(out_uv + r * stride, uv + r * stride, w));
+		for (int x = w; x < stride; x++) {
+			CHECK(out_y[r * stride + x] == 0xa5);
+			if (r < h / 2)
+				CHECK(out_uv[r * stride + x] == 0xa5);
+		}
+	}
+	for (int c = 0; c < IN_PLANES; c++) {
+		for (int r = 0; r < h / 2; r++) {
+			_Float16 *row = input + (c * (h / 2) + r) * pitch;
+			const uint8_t *src = y + (2 * r + c / 2) * stride + c % 2;
+
+			for (int x = 0; x < gw; x++)
+				CHECK(row[x] == a.lut[src[2 * x]]);
+			for (int x = gw; x < pitch; x++)
+				CHECK(row[x] == -1);
+		}
+	}
+}
+
 int main(void)
 {
 	/* 6x4 frame -> gw = 3 (< 8), so scalar tail runs even on aarch64 NEON. */
@@ -43,6 +95,12 @@ int main(void)
 	struct cdn_frame in = { in_y, in_uv, w, h, w, w };
 	struct cdn_frame out = { out_y, out_uv, w, h, w, w };
 	struct cdn_frame bad_out = { out_y, out_uv, w - 2, h, w, w };
+
+	check_input(false);
+#ifdef ANE_NEON
+	if (getauxval(AT_HWCAP) & HWCAP_ASIMDHP)
+		check_input(true);
+#endif
 
 	/* Oversized frame dimensions must be rejected cleanly. */
 	CHECK(!ane_create(CDN_MAX_FRAME_DIM + 2, 16, 0));
