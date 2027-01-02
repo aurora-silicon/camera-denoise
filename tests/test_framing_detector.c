@@ -181,6 +181,67 @@ int main(int argc, char **argv)
 		CHECK(detections == 0);
 		ops->destroy(s);
 	}
+	/* A fixed zoom without framing: the middle of the picture from the first
+	 * frame on, standing still, with neither the model nor a detection. */
+	cfg.background = 0;
+	cfg.zoom = 2.0f;
+	s = cdn_framing_create(&cfg, "/nonexistent/model.onnx", NULL);
+	CHECK(s);
+	if (s) {
+		for (unsigned i = 0; i < 40; i++) {
+			memset(out, 0, bytes);
+			CHECK(ops->process(s, in, out, pts + i * 33333333ull) == 0);
+			CHECK(out[(H / 2) * W + W / 2 + 75] == 235 && out[(H / 2) * W + W / 2 + 85] != 235);
+			CHECK(out[(H / 2) * W + W / 2 - 75] == 235 && out[(H / 2) * W + W / 2 - 85] != 235);
+			if (i == 20) ops->reset(s);
+		}
+		cdn_framing_idle(s);
+		cdn_framing_stats(s, &detections, &faces, &detect_ms);
+		CHECK(detections == 0 && faces == 0);
+		ops->destroy(s);
+	}
+	/* The same through new controls while it runs: whole, Center Stage with
+	 * detections, the fixed zoom without, and whole again, bit for bit. */
+	const struct ce_view_ops *view = camera_effects_view_entry();
+	struct ce_config now = cfg;
+	now.zoom = 0;
+	s = cdn_framing_create(&now, argv[1], NULL);
+	CHECK(s && view && view->abi == CE_ABI);
+	if (s) {
+		uint64_t t = pts;
+		unsigned off;
+		CHECK(ops->process(s, in, out, t) == 0 && !memcmp(in, out, bytes) && view->whole(s) == 1);
+		now.framing = 1;
+		CHECK(view->set(s, &now) == 0 && view->whole(s) == 0);
+		for (unsigned i = 0; i < 60; i++) {
+			CHECK(ops->process(s, in, out, t += 33333333ull) == 0);
+			cdn_framing_idle(s);
+		}
+		cdn_framing_stats(s, &detections, &faces, &detect_ms);
+		CHECK(detections >= 18 && detections <= 21);
+		CHECK(out[(H / 2) * W + W / 2 + 55] == 235); /* the default 1.5x */
+		now.framing = 0; now.zoom = 2.0f;
+		CHECK(view->set(s, &now) == 0);
+		for (unsigned i = 0; i < 60; i++) CHECK(ops->process(s, in, out, t += 33333333ull) == 0);
+		CHECK(out[(H / 2) * W + W / 2 + 75] == 235 && out[(H / 2) * W + W / 2 + 85] != 235);
+		cdn_framing_stats(s, &off, &faces, &detect_ms);
+		CHECK(off == detections && view->whole(s) == 0);
+		now.zoom = 0;
+		CHECK(view->set(s, &now) == 0);
+		for (unsigned i = 0; i < 60; i++) CHECK(ops->process(s, in, out, t += 33333333ull) == 0);
+		CHECK(view->whole(s) == 1 && !memcmp(in, out, bytes));
+		ops->destroy(s);
+	}
+	/* No face model: Center Stage is refused, the picture goes on. */
+	s = cdn_framing_create(&now, "/nonexistent/model.onnx", NULL);
+	CHECK(s);
+	if (s) {
+		now.framing = 1;
+		CHECK(view->set(s, &now) != 0);
+		CHECK(ops->process(s, in, out, pts) == 0 && !memcmp(in, out, bytes));
+		ops->destroy(s);
+	}
+	cfg.background = 1;
 	/* Manual zoom 2, framing and background both requested: framing only. */
 	cfg.framing = 1;
 	cfg.zoom = 2.0f;

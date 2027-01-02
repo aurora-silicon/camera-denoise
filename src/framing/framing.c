@@ -37,6 +37,9 @@ void cdn_framing_params_default(struct cdn_framing_params *p)
 		.zoom_omega = 3.0f,
 		.pan_speed = 0.4f,
 		.zoom_speed = 0.8f,
+		.glide_time = 1.5f,
+		.glide_omega = 8.0f,
+		.glide_speed = 2.0f,
 		.max_step = 0.1f,
 	};
 }
@@ -57,9 +60,12 @@ static double zoom_hi(const struct cdn_framer *f)
 	return isfinite(f->zoom_max) && f->zoom_max >= lo ? f->zoom_max : lo;
 }
 
-/* Zoom shown when no face drives it: the manual zoom, else the default. */
+/* Zoom shown when no face drives it: the manual zoom, else the default, or the
+ * whole picture without framing. */
 static double rest_zoom(const struct cdn_framer *f)
 {
+	if (f->fixed && !(f->zoom_manual > 1))
+		return 1;
 	double z = (isfinite(f->zoom_manual) && f->zoom_manual > 0) ? f->zoom_manual
 		 : (isfinite(f->zoom_default) ? f->zoom_default : 1.0);
 	return clampd(z, zoom_lo(f), zoom_hi(f));
@@ -88,6 +94,7 @@ void cdn_framer_reset(struct cdn_framer *f)
 	f->last_pts = f->last_face = 0;
 	f->hits = 0;
 	f->started = f->have_faces = 0;
+	f->glide = 0;
 }
 
 void cdn_framer_init(struct cdn_framer *f, const struct cdn_framing_params *p,
@@ -112,6 +119,28 @@ static void rest_goal(struct cdn_framer *f)
 {
 	f->cx.goal = f->cy.goal = 0.5;
 	f->lz.goal = log(rest_zoom(f));
+}
+
+void cdn_framer_set(struct cdn_framer *f, int framing, float zoom_manual)
+{
+	if (!f)
+		return;
+	f->fixed = !framing;
+	f->zoom_manual = zoom_manual;
+	f->glide = f->p.glide_time;
+	if (f->fixed || !f->have_faces) {
+		f->have_faces = 0;
+		f->hits = 0;
+		rest_goal(f);
+	} else if (zoom_manual > 0) {
+		/* The faces stay the centre; the next detection refines it. */
+		f->lz.goal = log(rest_zoom(f));
+	}
+}
+
+int cdn_framer_whole(const struct cdn_framer *f)
+{
+	return f && f->fixed && f->lz.goal == 0 && f->lz.pos == 0;
 }
 
 void cdn_framer_faces(struct cdn_framer *f, const struct cdn_face *faces, unsigned n, uint64_t pts)
@@ -201,7 +230,7 @@ static void axis_step(struct cdn_axis *a, double omega, double vmax, double dt)
 static void window_of(const struct cdn_framer *f, double cx, double cy, double lz,
 		      struct cdn_window *w)
 {
-	double z = clampd(exp(lz), zoom_lo(f), zoom_hi(f));
+	double z = clampd(exp(lz), 1, zoom_hi(f)); /* below zoom_lo only on a glide */
 	cx = clamp_centre(cx, z);
 	cy = clamp_centre(cy, z);
 	w->w = f->width / z;
@@ -226,10 +255,16 @@ void cdn_framer_step(struct cdn_framer *f, uint64_t pts, struct cdn_window *w)
 		rest_goal(f);
 	}
 	if (dt > 0) {
-		axis_step(&f->lz, p->zoom_omega, p->zoom_speed, dt);
-		axis_step(&f->cx, p->pan_omega, p->pan_speed, dt);
-		axis_step(&f->cy, p->pan_omega, p->pan_speed, dt);
-		double z = clampd(exp(f->lz.pos), zoom_lo(f), zoom_hi(f));
+		int quick = f->glide > 0;
+		double zo = quick ? p->glide_omega : p->zoom_omega;
+		double zv = quick ? p->glide_speed : p->zoom_speed;
+		double po = quick ? p->glide_omega : p->pan_omega;
+		double pv = quick ? p->glide_speed : p->pan_speed;
+		f->glide -= dt;
+		axis_step(&f->lz, zo, zv, dt);
+		axis_step(&f->cx, po, pv, dt);
+		axis_step(&f->cy, po, pv, dt);
+		double z = clampd(exp(f->lz.pos), 1, zoom_hi(f));
 		f->lz.pos = log(z);
 		f->cx.pos = clamp_centre(f->cx.pos, z);
 		f->cy.pos = clamp_centre(f->cy.pos, z);

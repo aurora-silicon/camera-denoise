@@ -5,7 +5,10 @@ set -euo pipefail
 filter=$1
 fixture=$2
 work=$3
-mkdir -p "$work/runtime" "$work/config";chmod 700 "$work/runtime"
+framing_plugin=${4:-}
+mkdir -p "$work/runtime" "$work/config/aurora-camera-denoise";chmod 700 "$work/runtime"
+# The same result on every host, also on a Mac whose board has framing.
+printf '[denoise]\nframing-supported = false\n' > "$work/config/aurora-camera-denoise/denoise.conf"
 export LC_ALL=C XDG_CONFIG_HOME="$work/config"
 # The private runtime directory isolates the standard core/socket name.
 export XDG_RUNTIME_DIR="$work/runtime" PIPEWIRE_RUNTIME_DIR="$work/runtime" PIPEWIRE_REMOTE=pipewire-0
@@ -44,7 +47,7 @@ pw-cli enum-params "$b" Props > "$work/B-off.txt"
 pw-cli set-param "$a" Props '{ params = [ "camera.background" "blur" ] }'
 pw-cli enum-params "$a" Props > "$work/A-blur.txt"
 pw-cli enum-params "$b" Props > "$work/B-still-off.txt"
-# Board has no framing block on this host; reject the whole mixed transaction.
+# Framing is not supported here; reject the whole mixed transaction.
 pw-cli set-param "$a" Props '{ params = [ "camera.background" "replace" "camera.background.path" "/unused.png" "camera.framing" true ] }'
 pw-cli enum-params "$a" Props > "$work/A-rejected.txt"
 python3 - "$work" <<'PY'
@@ -94,6 +97,38 @@ grep -q 'name=aurora_camera_denoise\.camera-effects-fixture .*background=blur' "
 grep -q 'name=aurora_camera_denoise\.camera-effects-fixture .*background=off' "$work/ctl-default-off.txt"
 kill "$def_pid" 2>/dev/null || true
 wait "$def_pid" 2>/dev/null || true
+if test -n "$framing_plugin"; then
+    # A board with framing: a fixed zoom works without it, and turning framing
+    # off alone goes back to the whole picture.
+    mkdir -p "$work/backends" "$work/config2/aurora-camera-denoise"
+    ln -sf "$(realpath "$framing_plugin")" "$work/backends/libaurora-camera-framing.so"
+    printf '[denoise]\nframing-supported = true\nframing-zoom-min = 1.0\nframing-zoom-max = 3.0\nframing-zoom-default = 1.5\n' \
+        > "$work/config2/aurora-camera-denoise/denoise.conf"
+    XDG_CONFIG_HOME="$work/config2" CDN_BACKEND_DIR="$work/backends" \
+        "$filter" --stream callC --mode off > "$work/C.log" 2>&1 & pids+=($!)
+    for i in $(seq 1 100); do
+        if test -n "$(find_node aurora_camera_denoise.callC.camera-effects-fixture)"; then break; fi
+        sleep .05
+    done
+    expect() {
+        "$filter" --stream callC --ctl "$1" > "$work/ctl-C.txt"
+        grep -q "$2" "$work/ctl-C.txt" || { echo "FAIL: --ctl $1:" >&2; cat "$work/ctl-C.txt" >&2; exit 1; }
+    }
+    expect status 'framing.supported=true framing=off zoom=0.000 .*zoom.manual=true'
+    expect framing=off,zoom=2.0 'framing=off zoom=2.000'
+    expect framing=on 'framing=on zoom=2.000'
+    expect framing=off 'framing=off zoom=0.000'
+    expect framing=on,zoom=2.0 'framing=on zoom=2.000'
+    expect framing=toggle 'framing=off zoom=0.000'
+    expect zoom=1.5 'framing=off zoom=1.500'
+    expect framing=on,zoom=auto 'framing=on zoom=0.000'
+    if "$filter" --stream callA --ctl zoom=2.0 > "$work/ctl-A-zoom.txt" 2>&1; then
+        echo "FAIL: --ctl zoom=2.0 should fail without framing support" >&2
+        exit 1
+    fi
+    grep -q 'zoom.manual=false' "$work/ctl-A-status.txt"
+    echo "PASS: fixed zoom with and without framing"
+fi
 echo "PASS: --ctl status, mutation, unsupported-framing rejection, default-stream targeting, and stream isolation"
 
 timeout 12 "$fixture" --sink > "$work/sink.log" 2>&1 & sink=$!;pids+=("$sink")

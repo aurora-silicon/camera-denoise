@@ -407,6 +407,68 @@ static void test_nonfinite_and_bounds(void)
 	cdn_nv12_crop_scale(NULL, dummy_in, dummy_out, &valid_win);
 }
 
+/* Run until the window rests; every step must be small and in one direction.
+ * Returns the frames until the zoom is within 1 % of the goal. */
+static unsigned glide(struct run *r, const struct cdn_face *face, double zoom, double x)
+{
+	unsigned frames = 0, moved = 0;
+	for (unsigned i = 0; i < 90; i++) {
+		struct cdn_window was = r->w;
+		run_frame(r, face, face ? 1 : 0, i);
+		double z0 = 1920 / was.w, z1 = 1920 / r->w.w;
+		CHECK(fabs(log(z1 / z0)) < 0.07);
+		CHECK(fabs(cx(&r->w) - cx(&was)) < 1920 * 0.07);
+		CHECK((z1 - z0) * (zoom - z0) >= 0);
+		CHECK(r->w.x >= 0 && r->w.x + r->w.w <= 1920 + 1e-6);
+		if (fabs(z1 / zoom - 1) > 0.01) frames = i + 1;
+		if (memcmp(&was, &r->w, sizeof(was))) moved = i + 1;
+	}
+	CHECK(moved <= 60); /* then it rests, for the hardware scaler */
+	CHECK(fabs(1920 / r->w.w - zoom) < 0.01);
+	CHECK(fabs(cx(&r->w) - x) < 1);
+	return frames;
+}
+
+/* The controls change while the picture runs: it glides to the new view. */
+static void test_glide(void)
+{
+	const struct cdn_face left = { 0.25f, 0.4f, 0.1f, 0.2f, 0.95f };
+	struct run r;
+	run_init(&r, 0);
+	cdn_framer_set(&r.f, 0, 0);
+	cdn_framer_reset(&r.f);
+	cdn_framer_step(&r.f, r.pts, &r.w);
+	CHECK(r.w.x == 0 && r.w.y == 0 && r.w.w == 1920 && r.w.h == 1080);
+	CHECK(cdn_framer_whole(&r.f));
+	/* Whole, 2x, 1.2x, 3x and whole again: each within a second. */
+	static const float zoom[] = { 2.0f, 1.2f, 3.0f, 0 };
+	for (unsigned k = 0; k < 4; k++) {
+		cdn_framer_set(&r.f, 0, zoom[k]);
+		CHECK(!cdn_framer_whole(&r.f));
+		unsigned n = glide(&r, NULL, zoom[k] > 0 ? zoom[k] : 1, 960);
+		CHECK(n >= 6 && n <= 30);
+	}
+	CHECK(cdn_framer_whole(&r.f));
+	CHECK(r.w.x == 0 && r.w.y == 0 && r.w.w == 1920 && r.w.h == 1080);
+	/* A small change of the slider is not lost in the dead zone. */
+	cdn_framer_set(&r.f, 0, 2.0f); glide(&r, NULL, 2.0, 960);
+	cdn_framer_set(&r.f, 0, 2.1f); glide(&r, NULL, 2.1, 960);
+	/* Center Stage on with a face on the left, then the fixed zoom again. */
+	cdn_framer_set(&r.f, 1, 2.1f);
+	for (unsigned i = 0; i < 120; i++) run_frame(&r, &left, 1, i);
+	CHECK(cx(&r.w) < 700);
+	cdn_framer_set(&r.f, 1, 2.5f); glide(&r, &left, 2.5, cx(&r.w));
+	cdn_framer_set(&r.f, 0, 2.5f); glide(&r, NULL, 2.5, 960);
+	CHECK(!cdn_framer_whole(&r.f));
+	/* From the whole picture to a board whose lowest zoom is above 1x. */
+	cdn_framer_init(&r.f, NULL, 1920, 1080, 1.3f, 3.0f, 1.5f, 0);
+	cdn_framer_set(&r.f, 0, 0); cdn_framer_reset(&r.f); cdn_framer_step(&r.f, r.pts, &r.w);
+	CHECK(r.w.w == 1920);
+	cdn_framer_set(&r.f, 1, 0); glide(&r, NULL, 1.5, 960);
+	cdn_framer_set(&r.f, 0, 0); glide(&r, NULL, 1, 960);
+	CHECK(cdn_framer_whole(&r.f));
+}
+
 /* Every sample of the scaler against the plain formula, whatever the CPU offers. */
 static uint8_t plain(const uint8_t *in, int w, int h, int ch, int c, int ox, int oy,
 		     double x0, double y0, double ww, double wh)
@@ -484,6 +546,7 @@ int main(void)
 	test_manual_and_limits();
 	test_tight_zoom_headroom();
 	test_nonfinite_and_bounds();
+	test_glide();
 	if (failures) fprintf(stderr, "%d failures\n", failures);
 	return failures != 0;
 }

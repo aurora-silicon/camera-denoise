@@ -84,4 +84,4 @@ The same `Props` parameter can also be set directly with `pw-cli`:
 
     pw-cli set-param NODE_ID Props '{ params = [ "camera.framing" true "camera.zoom" 0.0 ] }'
 
-`camera.zoom` 0 is automatic zoom; a value within `camera.zoom.min`..`camera.zoom.max` fixes the zoom and keeps following the faces. The plugin does framing only, not background blur. Face detection uses the MIT-licensed YuNet model from the OpenCV model zoo ([data/framing](data/framing/README.md)). Details in [docs/effects.md](docs/effects.md#framing-plugin-center-stage).
+`camera.zoom` 0 is automatic zoom; a value within `camera.zoom.min`..`camera.zoom.max` fixes the zoom and keeps following the faces. With framing off, a fixed zoom shows the middle of the picture and follows nobody (`--ctl framing=off,zoom=2.0`). The plugin does framing only, not background blur. Face detection uses the MIT-licensed YuNet model from the OpenCV model zoo ([data/framing](data/framing/README.md)). Details in [docs/effects.md](docs/effects.md#framing-plugin-center-stage).
