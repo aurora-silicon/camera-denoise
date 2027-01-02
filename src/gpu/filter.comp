@@ -26,10 +26,10 @@ int median(int off) {
     }
     return n<4 ? 0 : a[n/2];
 }
-void scale(int range, int off) {
+void scale(int kmin, int range, int off) {
     // Match the CPU's largest shift whose quotient fits 16 bits, without int64.
     int sh=16;
-    uint num=uint(32767-4095)<<16;
+    uint num=uint(32767-kmin)<<16;
     while((num>>uint(16-sh))/uint(range)>65535u) sh--;
     par[off]=int((num>>uint(16-sh))/uint(range)); par[off+1]=sh;
 }
@@ -37,20 +37,40 @@ void main() {
     int i=int(gl_GlobalInvocationID.x), x=i%pc.w, y=i/pc.w;
     if(PASS==8) {
         if(i!=0) return;
+        if(pc.seed!=0) {
+            uint lsum=uint(par[14]), ln=uint(((pc.w+3)>>2)*((pc.h+3)>>2));
+            par[12]=ln>0u ? int((lsum/ln)*16u+((lsum%ln)*16u)/ln) : 128*16;
+            par[14]=0; par[15]=0;
+            return;
+        }
+        uint tsum=uint(par[14]), tn=uint(par[15]);
+        int ly16=tn>0u ? int((tsum/tn)*16u+((tsum%tn)*16u)/tn) : 128*16;
+        par[14]=0; par[15]=0;
         par[0]+=(median(0)-par[0])/4;
         par[1]+=(median(144)-par[1])/4;
+        par[12]+=(ly16-par[12])/4;
         int med=max(par[0],8), mc=max(par[1],8);
-        par[2]=(med*320)>>8; par[3]=max((med*512)>>8,par[2]+1)-par[2];
-        scale(par[3],4);
-        par[6]=(med*416)>>8; par[7]=max((med*896)>>8,par[6]+1)-par[6];
-        scale(par[7],8);
+        int ll_luma=clamp((123*16-par[12])*4,0,256);
+        int ll_noise=clamp(((med-38)*256)/10,0,256);
+        int ll=(ll_luma*ll_noise+128)>>8;
+        int age_max=7+((8*ll+128)>>8);
+        int kmin=32767/(age_max+1);
+        par[13]=age_max;
+        int lo_mul=320+((96*ll+128)>>8), hi_mul=512+((192*ll+128)>>8);
+        par[2]=(med*lo_mul)>>8; par[3]=max((med*hi_mul)>>8,par[2]+1)-par[2];
+        scale(kmin,par[3],4);
+        int alo_mul=416+((192*ll+128)>>8), ahi_mul=896+((384*ll+128)>>8);
+        par[6]=(med*alo_mul)>>8; par[7]=max((med*ahi_mul)>>8,par[6]+1)-par[6];
+        scale(kmin,par[7],8);
         par[10]=clamp((med*7+16)>>5,1,64);
         par[11]=clamp((mc*21+32)>>6,1,64);
         return;
     }
     if(PASS==0) {
         if(i>=N) return;
-        hist[HY+i]=src(x,y,false)<<4; hist[AGE+i]=1;
+        int v0=src(x,y,false);
+        hist[HY+i]=v0<<4; hist[AGE+i]=1;
+        if(((x&3)==0) && ((y&3)==0)) atomicAdd(par[14],v0);
         if(i<N/2) hist[HC+i]=src(x,y,true)<<4;
         // First frame is unfiltered. One invocation owns each output word.
         if(i<(N+N/2+3)/4) {
@@ -77,9 +97,10 @@ void main() {
         int m=0,a=0;
         for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) m+=tmp[DIFF+at(x+dx,y+dy)]&65535;
         for(int dy=-2;dy<=2;dy++) a+=tmp[HS+at(x,y+dy)];
-        int km=4095+max(ramp(m,par[2],par[3],par[4],par[5]),ramp(abs(a),par[6],par[7],par[8],par[9]));
+        int age_max=par[13], kmin=32767/(age_max+1);
+        int km=kmin+max(ramp(m,par[2],par[3],par[4],par[5]),ramp(abs(a),par[6],par[7],par[8],par[9]));
         int ag=hist[AGE+i], kk=max(km,32767/(ag+1));
-        hist[AGE+i]=km>16383 ? 1 : min(ag+1,7);
+        hist[AGE+i]=km>16383 ? 1 : min(ag+1,age_max);
         int nh=hist[HY+i]+mulq((src(x,y,false)<<4)-hist[HY+i],kk);
         hist[HY+i]=nh; tmp[KY+i]=kk; tmp[TY+i]=sat((nh+8)>>4);
     } else if(PASS==4) {

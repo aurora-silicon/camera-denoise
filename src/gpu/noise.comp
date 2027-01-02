@@ -22,6 +22,10 @@ void main() {
     }
     barrier();
     if(lane==0) {
+        if(!c && count>0u) {
+            atomicAdd(par[14],int(total));
+            atomicAdd(par[15],int(count));
+        }
         int med=-1;
         if(count>0 && total/count>=20 && total/count<=245) {
             uint acc=0, mid=count/2;

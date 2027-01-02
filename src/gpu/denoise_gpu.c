@@ -277,7 +277,7 @@ static int init(struct gpu *s)
 		if (rc) return rc;
 	}
 	int32_t *par = s->b[4].map;
-	memset(par, 0, PARAM_BYTES); par[0] = 32; par[1] = 16;
+	memset(par, 0, PARAM_BYTES); par[0] = 32; par[1] = 16; par[12] = 128 * 16; par[13] = 7;
 	return cache_sync(s, &s->b[4], false);
 }
 
@@ -354,8 +354,10 @@ static int execute(struct gpu *s, struct buffer *y, struct buffer *uv, const str
 	vkCmdBindDescriptorSets(s->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->layout, 0, 1, &s->set, 0, NULL);
 	vkCmdPushConstants(s->cmd, s->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*pc), pc);
 	uint32_t n = (uint32_t)s->w*s->h;
-	if (!s->valid) dispatch(s, 0, (n+127)/128);
-	else {
+	if (!s->valid) {
+		dispatch(s, 0, (n+127)/128);
+		dispatch(s, 8, 1);
+	} else {
 		dispatch(s, 9, 288); // block histograms
 		dispatch(s, 8, 1);   // medians, noise smoothing and thresholds
 		for (int pass = 1; pass <= 7; pass++) {

@@ -24,7 +24,9 @@ static int setup(struct context *c)
 {
 	VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_1};
 	VkInstanceCreateInfo ici={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
-	VK(vkCreateInstance(&ici,NULL,&c->instance));
+	VkResult r=vkCreateInstance(&ici,NULL,&c->instance);
+	if(r==VK_ERROR_INCOMPATIBLE_DRIVER) return 77;
+	VK(r);
 	uint32_t n=0; VK(vkEnumeratePhysicalDevices(c->instance,&n,NULL));
 	VkPhysicalDevice *dev=calloc(n,sizeof(*dev)); if(!dev || !n) { free(dev); return 77; }
 	VK(vkEnumeratePhysicalDevices(c->instance,&n,dev));
