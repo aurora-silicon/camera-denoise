@@ -151,10 +151,17 @@ void cdn_framer_faces(struct cdn_framer *f, const struct cdn_face *faces, unsign
 	f->have_faces = 1;
 	f->last_face = pts;
 
-	/* Fit the people's box, in pixels, into a window of the output aspect. */
-	double bw = (x1 - x0) * f->width * p->margin, bh = (y1 - y0) * f->height * p->margin;
-	double z = (isfinite(f->zoom_manual) && f->zoom_manual > 0) ? f->zoom_manual
-		 : fmin(f->width / bw, f->height / bh);
+	/* Fit the people's box into a window of the output aspect.
+	 * Near the camera (a laptop on a desk) the bodies do not fit any more:
+	 * keep the default zoom, or as much of it as shows the whole faces with
+	 * their headroom, rather than opening up to a view with no room to pan. */
+	int automatic = !(isfinite(f->zoom_manual) && f->zoom_manual > 0);
+	double z = rest_zoom(f);
+	if (automatic) {
+		double bw = (x1 - x0) * p->margin, bh = (y1 - y0) * p->margin;
+		double heads = (fy1 - y0) * p->margin;
+		z = fmin(1 / bw, fmax(1 / bh, fmin(z, 1 / heads)));
+	}
 	z = clampd(z, zoom_lo(f), zoom_hi(f));
 	double lz = log(z), tx = (x0 + x1) / 2, ty = (y0 + y1) / 2;
 
@@ -168,12 +175,16 @@ void cdn_framer_faces(struct cdn_framer *f, const struct cdn_face *faces, unsign
 	double half = 0.5 / zg;
 	double ty_cap = fmax(y0 + half, fmin(fy1 - half, (fy0 + fy1) / 2));
 	ty = fmin(ty, ty_cap);
-	tx = clamp_centre(tx, zg);
-	ty = clamp_centre(ty, zg);
 	if (fabs(tx - f->cx.goal) > p->deadzone_pan / zg)
 		f->cx.goal = tx;
 	if (fabs(ty - f->cy.goal) > p->deadzone_pan / zg)
 		f->cy.goal = ty;
+	/* When the face union fits in the crop, keep the pan dead zone from
+	 * clipping either the chin or the forehead. */
+	if (automatic && fy1 - fy0 <= 2 * half) {
+		f->cy.goal = fmax(f->cy.goal, fmin(ty, fy1 - half));
+		f->cy.goal = fmin(f->cy.goal, fmax(ty, fy0 + half));
+	}
 	f->cx.goal = clamp_centre(f->cx.goal, zg);
 	f->cy.goal = clamp_centre(f->cy.goal, zg);
 }
