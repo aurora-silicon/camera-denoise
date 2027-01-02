@@ -19,7 +19,7 @@ The levels are board data in `/usr/share/aurora-camera-denoise/boards.conf`, key
 
 | Board | On at gain | Off below | Noise on / off |
 | --- | --- | --- | --- |
-| MacBook Neo (`apple,j700`) | 2304 (9x) | 1792 (7x) | 7 / 5 |
+| Macs with a 1080p FaceTime HD IMX558 camera (`sensor:imx558`, `apple,j700`, M3 MacBook Pro `apple,j504`/`apple,j514*`/`apple,j516*`) | 2304 (9x) | 1792 (7x) | 7 / 5 |
 | Macs with a Center Stage camera (`sensor:imx958-uw`, `of:apple,center-stage`) | 3584 (14x) | 2816 (11x) | 7 / 5 |
 
 Kernels without the gain report fall back to the noise signal alone.

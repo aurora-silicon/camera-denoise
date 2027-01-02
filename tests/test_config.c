@@ -149,7 +149,62 @@ int main(int argc, char **argv)
 		CHECK(cdn_config_load_sensor(&c, "imx958-uw", compat, shipped, NULL, 0) == 0);
 		CHECK(!strcmp(c.board, "sensor:imx958-uw") && c.trig.enter_gain == 3584);
 		CHECK(cdn_config_load_sensor(&c, "imx558", compat, shipped, NULL, 0) == 0);
+		CHECK(!strcmp(c.board, "sensor:imx558") &&
+		      c.trig.enter_gain == 2304 && c.trig.exit_gain == 1792 &&
+		      c.trig.enter_noise == 7.0f && c.trig.exit_noise == 5.0f &&
+		      !c.framing.supported);
+		CHECK(cdn_config_load_sensor(&c, "imx248", compat, shipped, NULL, 0) == 0);
 		CHECK(!strcmp(c.board, "apple,j700") && c.trig.enter_gain == 2304 && !c.framing.supported);
+
+		/* IMX558 MacBook Pro boards (J504, J514s/c/m, J516s/c/m) resolve
+		 * their compatible fallback before sensor detection and upgrade
+		 * cleanly to [sensor:imx558]; unlisted IMX558 boards (e.g. J613)
+		 * also match [sensor:imx558] once sysfs reports imx558. */
+		{
+			static const struct {
+				const char *board;
+				const char *soc;
+			} imx558_mbp[] = {
+				{ "apple,j504",  "apple,t8122" },
+				{ "apple,j514s", "apple,t6030" },
+				{ "apple,j514c", "apple,t6031" },
+				{ "apple,j514m", "apple,t6034" },
+				{ "apple,j516s", "apple,t6030" },
+				{ "apple,j516c", "apple,t6031" },
+				{ "apple,j516m", "apple,t6034" },
+			};
+			char compat_mbp[512];
+
+			snprintf(compat_mbp, sizeof(compat_mbp), "%s/compat-imx558", dir);
+			for (size_t i = 0; i < sizeof(imx558_mbp) / sizeof(imx558_mbp[0]); i++) {
+				f = fopen(compat_mbp, "wb");
+				fwrite(imx558_mbp[i].board, 1, strlen(imx558_mbp[i].board) + 1, f);
+				fwrite(imx558_mbp[i].soc, 1, strlen(imx558_mbp[i].soc) + 1, f);
+				fwrite("apple,arm-platform", 1, 19, f);
+				fclose(f);
+
+				CHECK(cdn_config_load_sensor(&c, NULL, compat_mbp, shipped, NULL, 0) == 0);
+				CHECK(!strcmp(c.board, imx558_mbp[i].board));
+				CHECK(c.trig.enter_gain == 2304 && c.trig.exit_gain == 1792 &&
+				      c.trig.enter_noise == 7.0f && c.trig.exit_noise == 5.0f &&
+				      c.trig.fps_threshold == 30.0f && c.trig.ramp_down_frames == 30 &&
+				      !c.framing.supported);
+
+				CHECK(cdn_config_load_sensor(&c, "imx558", compat_mbp, shipped, NULL, 0) == 0);
+				CHECK(!strcmp(c.board, "sensor:imx558"));
+				CHECK(c.trig.enter_gain == 2304 && c.trig.exit_gain == 1792 &&
+				      c.trig.enter_noise == 7.0f && c.trig.exit_noise == 5.0f &&
+				      !c.framing.supported);
+			}
+
+			f = fopen(compat_mbp, "wb");
+			fwrite("apple,j613\0apple,t8122\0apple,arm-platform\0", 1, 42, f);
+			fclose(f);
+			CHECK(cdn_config_load_sensor(&c, "imx558", compat_mbp, shipped, NULL, 0) == 0);
+			CHECK(!strcmp(c.board, "sensor:imx558") && c.trig.enter_gain == 2304 &&
+			      c.trig.exit_gain == 1792 && !c.framing.supported);
+			remove(compat_mbp);
+		}
 
 		/* Synthetic sysfs tree: deferred-start empty -> populated sensor, filtered by driver. */
 		snprintf(sysfs, sizeof(sysfs), "%s/sysfs-test", dir);
